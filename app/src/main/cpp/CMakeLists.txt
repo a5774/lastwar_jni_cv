@@ -30,22 +30,24 @@ project("supercell")
 
 #set(CMAKE_CXX_STANDARD_REQUIRED ON)
 message(STATUS "Android Platform: ${ANDROID_PLATFORM}")
-#set(OpenCVSDK ${CMAKE_CURRENT_SOURCE_DIR}/OpenCV-android-sdk/sdk/native)
-#MESSAGE(STATUS "This is OPENCV_PATH dir " ${OpenCVSDK})
 
 #set(CMAKE_PREFIX_PATH ${OpenCVSDK}/jni/abi-arm64-v8a)
 #find_package(OpenCV REQUIRED)
 
+
 #include_directories(
 #        ${OpenCVSDK}/jni/include
 #)
-#
+
+
+
 #link_directories(
 #        ${OpenCVSDK}/staticlibs/arm64-v8a
 #        ${OpenCVSDK}/3rdparty/libs/arm64-v8a
 ##       ${FFmpeg}/arm64/lib
 #        # ${OpenCVSDK}/libs/arm64-v8a
 #)
+
 # Creates and names a library, sets it as either STATIC
 # or SHARED, and provides the relative paths to its source code.
 # You can define multiple libraries, and CMake builds them for you.
@@ -63,6 +65,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(GLOBAL_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(GLOBAL_LIBS ${CMAKE_CURRENT_SOURCE_DIR}/libs)
 #set(ANDROID_NATIVE_APP_GLUE ${ANDROID_NDK}/sources/android/native_app_glue)
+
 
 add_library(libopencv_java4
         SHARED

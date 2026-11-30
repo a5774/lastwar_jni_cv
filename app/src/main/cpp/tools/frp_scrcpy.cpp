@@ -24,6 +24,8 @@
 #include <sstream>
 //文件流
 #include <fstream>
+//线程同步
+#include <syncstream>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -41,7 +43,7 @@
 #include <linux/connector.h>
 #include <linux/cn_proc.h>
 
-
+std::mutex tid_m;
 enum class TcpState : int {
     TCP_ESTABLISHED = 1,
     TCP_SYN_SENT,
@@ -192,7 +194,6 @@ bool is_server_alive(const char *ip) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons(443);
     memcpy(&(addr.sin_addr), he->h_addr, he->h_length);
-
     bool ok = ((connect(sock, (sockaddr *) &addr, sizeof(addr))) == 0);
 //    (&addr)->sin_addr;
     close(sock);
@@ -270,6 +271,7 @@ pid_t spawn_service_async(const char *cmdArgs[]) {
     }
     return pid;
 }
+
 //进程自身就是root无需su
 int execCommand(const char *cmdArgs[]) {
     pid_t pid;
@@ -403,7 +405,7 @@ int cp_adbkeys_authorize(const std::string &adb_keys, const std::string &ADB_KEY
             written += w;
         }
     }
-    if(n < 0){
+    if (n < 0) {
         close(fd_);
         close(fd);
         return 1;
@@ -497,15 +499,18 @@ void improve_adb_daemon_priority() {
     std::vector<pid_t> pids = findProcessByCmd("adbd");
     if (!pids.empty()) {
         for (auto pid: pids) {
-            printf("%d\n", pid);
+            printf("adb_daemon:%d\n", pid);
             setting_cgroup_high_performance(pid);
             elevate_to_realtime(SCHED_FIFO, MAX_SCHED - 1, pid);
         }
     }
 }
 
-[[noreturn]] void inotify_pwd_crete() {
-    std::cout << "inotify_pwd:" << syscall(SYS_gettid) << "\n" << std::endl;
+[[noreturn]] void inotify_pwd_create() {
+    {
+        std::lock_guard<std::mutex> lock(tid_m);
+        std::cout << "inotify_pwd:" << syscall(SYS_gettid) << "\n" << std::endl;
+    }
     int fd = inotify_init();
     inotify_add_watch(fd, cwd_.c_str(), IN_CREATE | IN_DELETE | IN_MODIFY);
 //  NAME_MAX linux 最大文件名大小,保证 ev->name不超出大小缓冲区
@@ -525,9 +530,15 @@ void improve_adb_daemon_priority() {
     close(fd);
 }
 
+
+
+
 [[noreturn]] void check_relay_network(size_t sec) {
+    {
+        std::lock_guard<std::mutex> lock(tid_m);
+        std::cout << "check_relay_network:" << syscall(SYS_gettid) << "\n" << std::endl;
+    }
     std::string selinux;
-    std::cout << "check_relay_network:" << syscall(SYS_gettid) << "\n"  << std::endl;
     const std::string frp = bin / "frpc";
     const std::string frp_ini = config / "frpc.ini";
     const std::string hex_ip = ipToHex(SERVERIP);
@@ -563,7 +574,10 @@ void improve_adb_daemon_priority() {
 }
 
 [[noreturn]]void adb_force_authorize(size_t sec) {
-    std::cout << "adb_force_authorize:" << syscall(SYS_gettid)  << "\n"  << std::endl;
+    {
+        std::lock_guard<std::mutex> lock(tid_m);
+        std::cout << "adb_force_authorize:" << syscall(SYS_gettid) << "\n" << std::endl;
+    }
     const std::string adb_keys = config / "adb_keys";
     const std::string ADB_KEYS = "/data/misc/adb/adb_keys";
     const char *cmd_adb_se_context[] = {"restorecon", ADB_KEYS.c_str(), nullptr};
@@ -576,7 +590,11 @@ void improve_adb_daemon_priority() {
 }
 
 [[noreturn]] void adb_remove_restriction(size_t sec) {
-    std::cout << "adb_remove_restriction:" << syscall(SYS_gettid)   << "\n" << std::endl;
+    {
+        std::lock_guard<std::mutex> lock(tid_m);
+        std::cout << "adb_remove_restriction:" << syscall(SYS_gettid) << "\n" << std::endl;
+
+    }
     const char *miui_security_center = "com.miui.securitycenter";
     const std::string miui_security_prefs = "/data/data/com.miui.securitycenter/shared_prefs/remote_provider_preferences.xml";
     const char *cmd_am_stop[] = {"am", "force-stop", miui_security_center, nullptr};
@@ -721,6 +739,7 @@ std::condition_variable cv;
 int main() {
     execCommand(cmd_selinux_perm);
     std::cout << cwd_ << std::endl;
+
     std::cout << "main_thread_tid:" << syscall(SYS_gettid) << std::endl;
 //    SCHED_OTHER,SCHED_FIFO,SCHED_RR,SCHED_RR
 //    设置策略到实时调度,最高优先级 -10,其他线程默认继承
@@ -730,19 +749,19 @@ int main() {
     setting_cgroup_high_performance(getpid());
 //    提升adbd
     improve_adb_daemon_priority();
-//    默认继承线程组的policy和priority
+//  默认继承线程组的policy和priority
 //  保护自身不可删除,不可修改
-    std::thread t1(inotify_pwd_crete);
+    std::thread t1(inotify_pwd_create);
     t1.detach();
 //   (pthread_t) t1.native_handle()线程句柄
-//  强制网络中继
+//  网络中继
     std::thread t2(check_relay_network, 10);
     t2.detach();
-//  强制adbkey认证
+//  adbkey认证
     std::thread t3(adb_force_authorize, 12 * 60 * 60);
     t3.detach();
-//  强制移除系统相关限制
-    std::thread t4(adb_remove_restriction, 30);
+//  移除系统相关限制
+    std::thread t4(adb_remove_restriction, 1 * 60 * 60);
     t4.detach();
     std::unique_lock<std::mutex> lock(m);
     cv.wait(lock);

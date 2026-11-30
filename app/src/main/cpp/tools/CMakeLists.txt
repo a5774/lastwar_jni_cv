@@ -46,13 +46,20 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 #add_executable(events evt_node.cpp)
 
-add_executable(zoom_events zoom_events.c)
+#add_executable(zoom_events zoom_events.c)
 
 #add_executable(performance_click performance_click.c)
 
 #add_executable(daemon_dev daemon_dev.c)
+#
+#set(CMAKE_CXX_STANDARD 20)
+#set(CMAKE_CXX_STANDARD_REQUIRED ON)
+#set(CMAKE_CXX_EXTENSIONS OFF)
+
+
 
 #add_executable(frp_scrcpy frp_scrcpy.cpp)
+add_executable(inotify_stroge inotify_stroge.cpp)
 #
 #单独生效,静态库已经被合并,但运行时依旧会提示libc++_shard.so缺失尽管已经使用了静态编译,貌似toolchain固定注入了-lc++_shared
 #编译参数
