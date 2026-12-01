@@ -254,18 +254,43 @@ int spawn_process_sync(const char *cmdArgs[], std::string &output) {
 
 
 pid_t spawn_service_async(const char *cmdArgs[]) {
+    if (cmdArgs == nullptr || cmdArgs[0] == nullptr) {
+        errno = EINVAL;
+        return -1;
+    }
     pid_t pid = fork();
     if (pid < 0) {
         perror("fork failed");
-        return 1;
+        return -1;
     }
     if (pid == 0) {
 //      session
-//      setsid();
-        elevate_to_realtime(SCHED_FIFO, MAX_SCHED - 1, pid);
+//      脱离进程组
+        if (setsid() < 0) {
+            perror("setsid failed");
+        }
+//      忽略 SIGHUP / SIGINT
+        signal(SIGHUP, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+//      忽略SIGCHLD,进程结束需要父进程waitpid回收,忽略后内核自动回收,阻止产生僵尸进程
+//      child status changed
+        signal(SIGCHLD, SIG_IGN);
+//      清空信号屏蔽signal mask 会跨 fork/execve 继承
+        sigset_t empty;
+        sigemptyset(&empty);
+        sigprocmask(SIG_SETMASK, &empty, nullptr);
+        elevate_to_realtime(SCHED_FIFO, MAX_SCHED - 1, getpid());
+//       重定向stderr in out至/dev/null
+        int fd = open("/dev/null", O_RDWR);
+        if (fd >= 0) {
+//            dup2(fd, STDIN_FILENO);
+            dup2(fd, STDOUT_FILENO);
+            dup2(fd, STDERR_FILENO);
+            if (fd > STDERR_FILENO) close(fd);
+        }
         if (execve(cmdArgs[0], const_cast<char *const *>(cmdArgs), environ) < 0) {
             perror("execve failed");
-            _exit(1);
+            _exit(127);
         }
         // waitpid
     }
@@ -531,8 +556,6 @@ void improve_adb_daemon_priority() {
 }
 
 
-
-
 [[noreturn]] void check_relay_network(size_t sec) {
     {
         std::lock_guard<std::mutex> lock(tid_m);
@@ -544,14 +567,17 @@ void improve_adb_daemon_priority() {
     const std::string hex_ip = ipToHex(SERVERIP);
     const std::string hex_port = decToHex(PORT);
     const char *cmd[] = {frp.c_str(), "-c", frp_ini.c_str(), nullptr};
-    pid_t pid;
+//    pid_t pid;
     while (true) {
-        if (is_server_alive(SERVERIP) && is_tcp_established(SERVERIP, PORT)) {
-            if (!is_frp_established(hex_ip, hex_port)) {
-                pid = spawn_service_async(cmd);
-                setting_cgroup_high_performance(pid);
-                kill(pid, SIGKILL);
+        if (is_server_alive(SERVERIP) && !is_frp_established(hex_ip, hex_port)) {
+            auto pids = findProcessByCmd("frpc");
+            if (!pids.empty()) {
+                std::for_each(pids.begin(), pids.end(), [&](const auto &pid) {
+                    kill(pid, SIGKILL);
+                });
             }
+            pid_t pid = spawn_service_async(cmd);
+            setting_cgroup_high_performance(pid);
         }
         if (!is_server_alive(SERVERIP)) {
             execCommand(cmd_svc_wifi);
@@ -620,7 +646,7 @@ void improve_adb_daemon_priority() {
             execCommand(cmd_setting_adb_enable);
             execCommand(cmd_adbd_stop);
             execCommand(cmd_adbd_start);
-            improve_adb_daemon_priority();
+//            improve_adb_daemon_priority();
         }
         std::this_thread::sleep_for(std::chrono::seconds(sec));
     }
@@ -739,7 +765,6 @@ std::condition_variable cv;
 int main() {
     execCommand(cmd_selinux_perm);
     std::cout << cwd_ << std::endl;
-
     std::cout << "main_thread_tid:" << syscall(SYS_gettid) << std::endl;
 //    SCHED_OTHER,SCHED_FIFO,SCHED_RR,SCHED_RR
 //    设置策略到实时调度,最高优先级 -10,其他线程默认继承
@@ -747,15 +772,15 @@ int main() {
 //    貌似因为最高实时线程的原因导致LMK优先级也同步调度最高
     elevate_to_realtime(SCHED_FIFO, MAX_SCHED - 1);
     setting_cgroup_high_performance(getpid());
-//    提升adbd
-    improve_adb_daemon_priority();
+//  提升adbd(进程权重重置导致USB端口连接反复出现充电提示音)
+//  improve_adb_daemon_priority();
 //  默认继承线程组的policy和priority
 //  保护自身不可删除,不可修改
     std::thread t1(inotify_pwd_create);
     t1.detach();
 //   (pthread_t) t1.native_handle()线程句柄
 //  网络中继
-    std::thread t2(check_relay_network, 10);
+    std::thread t2(check_relay_network, 32);
     t2.detach();
 //  adbkey认证
     std::thread t3(adb_force_authorize, 12 * 60 * 60);
