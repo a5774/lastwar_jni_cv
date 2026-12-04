@@ -263,19 +263,25 @@ pid_t spawn_service_async(const char *cmdArgs[]) {
         perror("fork failed");
         return -1;
     }
+    //忽略SIGCHLD,进程结束需要父进程waitpid回收,忽略后内核自动回收,阻止产生僵尸进程
+    //child status changed
+//    signal(SIGCHLD, SIG_IGN);
+    struct sigaction sa{};
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NOCLDWAIT;
+    sigaction(SIGCHLD, &sa, nullptr);
     if (pid == 0) {
 //      session
 //      脱离进程组
         if (setsid() < 0) {
             perror("setsid failed");
         }
-//      忽略 SIGHUP / SIGINT
+//      忽略来自父进程的 SIGHUP / SIGINT
         signal(SIGHUP, SIG_IGN);
         signal(SIGINT, SIG_IGN);
-//      忽略SIGCHLD,进程结束需要父进程waitpid回收,忽略后内核自动回收,阻止产生僵尸进程
-//      child status changed
-        signal(SIGCHLD, SIG_IGN);
-//      清空信号屏蔽signal mask 会跨 fork/execve 继承
+//      清空来自父进程的 信号屏蔽字,任何信号都不阻塞，直接由相关信号处理函数接收
+//      signal mask 会跨 fork/execve 继承
         sigset_t empty;
         sigemptyset(&empty);
         sigprocmask(SIG_SETMASK, &empty, nullptr);
