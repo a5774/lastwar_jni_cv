@@ -25,6 +25,8 @@ if errorlevel 1 exit /b %errorlevel%
  adb push E:\lastwar_jni_cv\app\src\main\assets\bin\frp_scrcpy /sdcard/
  adb shell su -c mv /sdcard/frp_scrcpy /data/adb/modules/kvm-weak-improve/
  adb shell su -c chmod 777 /data/adb/modules/kvm-weak-improve/frp_scrcpy
+
+ cp  E:\lastwar_jni_cv\app\src\main\assets\bin\frp_scrcpy  E:\android-sdk\platform-tools\kvm-wek-improve\
 @REM  adb push E:\lastwar_jni_cv\app\src\main\assets\bin\inotify_stroge /sdcard/
 @REM  adb push E:\lastwar_jni_cv\app\src\main\assets\bin\zoom_events /sdcard/
 @REM  adb shell su -c mv /sdcard/zoom_events /data/lost+found

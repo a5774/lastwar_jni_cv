@@ -88,8 +88,8 @@ const char *cmd_setting_adb_enable[] = {"settings", "put", "global", "adb_enable
 const char *cmd_setting_adb_timeout[] = {"settings", "put", "global",
                                          "adb_allowed_connection_time", "0",
                                          nullptr};
-const char *dumpsys_device_idle_enable[] = {"dumpsys", "deviceidle", "disable",nullptr};
-const char *dumpsys_device_idle_disable[] = {"dumpsys", "deviceidle", "enable",nullptr};
+const char *dumpsys_device_idle_enabled[] = {"dumpsys", "deviceidle", "enabled",nullptr};
+const char *dumpsys_device_idle_disable[] = {"dumpsys", "deviceidle", "disable",nullptr};
 
 
 
@@ -274,6 +274,10 @@ int spawn_process_sync(const char *cmdArgs[], std::string &output) {
     ssize_t n;
     while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
         output.append(buf, n);
+    }
+    while (!output.empty() &&
+           (output.back() == '\n' || output.back() == '\r')) {
+        output.pop_back();
     }
     close(pipefd[0]);
     int status;
@@ -629,6 +633,7 @@ void improve_adb_daemon_priority() {
             selinux.clear();
         }
         spawn_process_sync(cmd_selinux_stat, selinux);
+        std::cout << '\n';
         if (!selinux.empty() && selinux == "Enforcing") {
             execCommand(cmd_selinux_perm);
         }
@@ -686,7 +691,13 @@ void improve_adb_daemon_priority() {
             execCommand(cmd_adbd_start);
 //            improve_adb_daemon_priority();
         }
-        spawn_process_sync(dumpsys_device_idle_enable, doze);
+        spawn_process_sync(dumpsys_device_idle_enabled, doze);
+//        for (unsigned char c : doze) {
+//            std::cout << std::hex << std::setw(2) << std::setfill('0')
+//                      << static_cast<int>(c) << ' ';
+//        }
+//        std::cout << '\n';
+//        std::cout <<doze << std::endl;
         if(!doze.empty() && doze == "1"){
             execCommand(dumpsys_device_idle_disable);
         }
