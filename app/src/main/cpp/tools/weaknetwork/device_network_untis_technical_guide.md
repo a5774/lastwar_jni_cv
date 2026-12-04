@@ -27,21 +27,21 @@
 正常启动流程如下：
 
 1. 检查有效 UID 是否为 root；非 root 时退出。
-2. 如果 stdout 是终端，发送 `ESC[?1049h` 进入备用屏幕，并注册退出/信号处理以恢复主屏幕。
+2. 如果是交互终端，注册退出/信号处理并显式启用输入回显；默认保留主屏幕缓冲区，供终端滚轮查看输出。
 3. 清空本次运行的 `device_network_untis.log`，启动应用缓存刷新子进程；主 shell 不等待刷新，子进程错误追加到主日志。
 4. `show_scheduling_info` 显示前台菜单进程的 `/proc` 和 cgroup 信息。
 5. `select_network_interface` 枚举网卡、推断默认接口并读取用户选择。
-6. 清理备用屏幕内容并进入菜单循环。
+6. 调用 `show_active_configurations` 汇总当前持久化的弱网/限速状态及独立的出站拦截状态，然后进入菜单循环；仅在备用屏幕启用时清屏。
 7. 按菜单选项调用相应函数；输入使用 `IFS= read -r`，不通过 `eval` 执行用户输入。
 
 脚本以内部参数 `__worker` 再次启动时，会在主菜单初始化之前进入 worker 分支，执行 `run_worker` 后退出。因此 worker 不会重新显示菜单，也不会重复启动应用缓存刷新。
 
-### 备用屏幕与终端输入
+### 终端显示与输入
 
-- 进入备用屏幕：`printf '\033[?1049h\033[H'`。
+- 默认使用主屏幕缓冲区，终端输出保留在滚动历史中，可由鼠标滚轮查看。
+- 备用屏幕实现仍保留：启用时使用 `printf '\033[?1049h\033[H'`，退出时发送 `\033[?1049l`；当前 `ALT_SCREEN_ENABLED=0`，因此默认不会切换。
 - 清屏并定位光标：`printf '\033[2J\033[H'`。
-- 正常退出或收到 HUP、INT、TERM 时，退出处理发送 `\033[?1049l`，恢复原来的主屏幕。
-- 备用屏幕只在 stdout 是 TTY 时启用；非交互调用不会输出这些控制序列。
+- 交互 TTY 启动和退出时均执行 `stty echo`，确保用户输入正常回显；命令行模式和非 TTY 调用不修改 echo 设置。
 - 菜单、网卡序号、包名序号、弱网参数、限速值和确认输入均通过 `read -r` 获取。
 - 使用统计页面单独用 `ESC[2J ESC[H` 刷新显示；输入 `q` 返回菜单。
 
@@ -165,6 +165,7 @@ worker 只接受能够识别并恢复的根 qdisc：`mq`、`pfifo_fast`、`fq_co
 | `die` | 输出错误并退出 |
 | `valid_uint`、`normalize_duration`、`validate_params`、`validate_rate` | 校验整数、将持续时间 0 转为无限时长、校验弱网参数和限速范围 |
 | `select_network_interface` | 枚举网卡，推断默认接口并读取用户选择 |
+| `show_active_configurations` | 网卡确定后，按弱网/限速类别显示目标应用和状态；出站拦截单独显示 |
 | `select_app_package` | 从缓存快照显示应用列表并返回所选包名 |
 | `refresh_app_cache` | 后台构建包名/显示名缓存，完成后原子替换 |
 | `get_app_display_name` | 包名映射或通过 overlay 查询应用显示名 |
@@ -180,7 +181,7 @@ worker 只接受能够识别并恢复的根 qdisc：`mq`、`pfifo_fast`、`fq_co
 | `show_usage_stats`、`show_usage_stats_once` | 获取、过滤并格式化最近 24 小时活动统计；不写独立统计日志 |
 | `confirm` | 读取清理残留操作的确认输入 |
 | `show_help` | 打印菜单和参数说明 |
-| `restore_alternate_screen` | 退出时还原终端主屏幕 |
+| `restore_alternate_screen` | 退出时启用终端输入回显；若备用屏幕处于启用状态则返回主屏幕 |
 
 ## 8. 运行文件与用途
 

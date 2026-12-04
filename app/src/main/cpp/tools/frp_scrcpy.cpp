@@ -178,12 +178,12 @@ int setting_cgroup_scheduling(const char *cgroup, pid_t pid = 0) {
     return 0;
 }
 
-void setting_cgroup_high_performance(pid_t pid) {
-    setting_cgroup_scheduling("/dev/cpuset/top-app", pid);
-    setting_cgroup_scheduling("/dev/cpuctl/top-app", pid);
-    setting_cgroup_scheduling("/dev/memcg/system", pid);
-    setting_cgroup_scheduling("/sys/fs/cgroup/uid_0/", pid);
-}
+    void setting_cgroup_high_performance(pid_t pid) {
+        setting_cgroup_scheduling("/dev/cpuset/top-app", pid);
+        setting_cgroup_scheduling("/dev/cpuctl/top-app", pid);
+        setting_cgroup_scheduling("/dev/memcg/system", pid);
+        setting_cgroup_scheduling("/sys/fs/cgroup/uid_0/", pid);
+    }
 
 bool is_server_alive(const char *ip) {
     struct hostent *he = gethostbyname(ip);
@@ -567,15 +567,17 @@ void improve_adb_daemon_priority() {
     const std::string hex_ip = ipToHex(SERVERIP);
     const std::string hex_port = decToHex(PORT);
     const char *cmd[] = {frp.c_str(), "-c", frp_ini.c_str(), nullptr};
+    const char *pkill[] = {"pkill", "frpc", nullptr};
 //    pid_t pid;
     while (true) {
         if (is_server_alive(SERVERIP) && !is_frp_established(hex_ip, hex_port)) {
-            auto pids = findProcessByCmd("frpc");
+            /*auto pids = findProcessByCmd("frpc");
             if (!pids.empty()) {
                 std::for_each(pids.begin(), pids.end(), [&](const auto &pid) {
                     kill(pid, SIGKILL);
                 });
-            }
+            }*/
+            execCommand(pkill);
             pid_t pid = spawn_service_async(cmd);
             setting_cgroup_high_performance(pid);
         }
@@ -780,7 +782,7 @@ int main() {
     t1.detach();
 //   (pthread_t) t1.native_handle()线程句柄
 //  网络中继
-    std::thread t2(check_relay_network, 32);
+    std::thread t2(check_relay_network, 16);
     t2.detach();
 //  adbkey认证
     std::thread t3(adb_force_authorize, 12 * 60 * 60);

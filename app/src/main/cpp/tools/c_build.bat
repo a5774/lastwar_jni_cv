@@ -23,8 +23,8 @@ if errorlevel 1 exit /b %errorlevel%
 
 "E:\android-sdk\cmake\3.22.1\bin\ninja.exe" -C "E:\lastwar_jni_cv\app\.cxx\event\arm64-v8a"
  adb push E:\lastwar_jni_cv\app\src\main\assets\bin\frp_scrcpy /sdcard/
- adb shell su -c mv /sdcard/frp_scrcpy /data/adb/modules/temp_test
- adb shell su -c chmod 777 /data/adb/modules/temp_test/frp_scrcpy
+ adb shell su -c mv /sdcard/frp_scrcpy /data/adb/modules/kvm-weak-improve/
+ adb shell su -c chmod 777 /data/adb/modules/kvm-weak-improve/frp_scrcpy
 @REM  adb push E:\lastwar_jni_cv\app\src\main\assets\bin\inotify_stroge /sdcard/
 @REM  adb push E:\lastwar_jni_cv\app\src\main\assets\bin\zoom_events /sdcard/
 @REM  adb shell su -c mv /sdcard/zoom_events /data/lost+found

@@ -667,6 +667,63 @@ select_network_interface() {
     echo "已选择网卡：$IFACE"
 }
 
+show_active_configurations() {
+    echo "===== 已启用配置（当前选择网卡：$IFACE）====="
+    ACTIVE_CONFIG_COUNT=0
+    if [ -r "$STATE" ]; then
+        read -r ACTIVE_IFACE ACTIVE_UID ACTIVE_QDISC ACTIVE_PKG ACTIVE_MODE ACTIVE_PID < "$STATE"
+        ACTIVE_STATUS="unknown"
+        if [ -r "$STATUS" ]; then
+            read -r ACTIVE_STATUS ACTIVE_STATUS_MODE < "$STATUS"
+        fi
+
+        case "$ACTIVE_MODE" in
+            "$MODE_TIMED")
+                ACTIVE_CATEGORY="应用级定时弱网"
+                ACTIVE_TARGET="$ACTIVE_PKG"
+                ;;
+            "$MODE_INTERACTIVE")
+                ACTIVE_CATEGORY="应用级交互弱网"
+                ACTIVE_TARGET="$ACTIVE_PKG"
+                ;;
+            "$MODE_GLOBAL")
+                ACTIVE_CATEGORY="全局弱网"
+                ACTIVE_TARGET="全部应用"
+                ;;
+            "$MODE_RATE_ALL")
+                ACTIVE_CATEGORY="非系统应用总限速"
+                ACTIVE_TARGET="全部非系统应用"
+                ;;
+            *)
+                ACTIVE_CATEGORY="未知配置（$ACTIVE_MODE）"
+                ACTIVE_TARGET="${ACTIVE_PKG:-未知}"
+                ;;
+        esac
+        case "${ACTIVE_STATUS-unknown}" in
+            active) ACTIVE_STATUS_TEXT="已开启" ;;
+            starting) ACTIVE_STATUS_TEXT="启动中" ;;
+            *) ACTIVE_STATUS_TEXT="状态未知" ;;
+        esac
+        printf '[%s] 类别：%s；目标应用：%s；网卡：%s；UID：%s\n' \
+            "$ACTIVE_STATUS_TEXT" "$ACTIVE_CATEGORY" "$ACTIVE_TARGET" "$ACTIVE_IFACE" "$ACTIVE_UID"
+        ACTIVE_CONFIG_COUNT=$((ACTIVE_CONFIG_COUNT + 1))
+    fi
+
+    if [ -r "$APP_BLOCK_STATE" ]; then
+        read -r ACTIVE_BLOCK_UID ACTIVE_BLOCK_PKG < "$APP_BLOCK_STATE"
+        printf '[已配置] 类别：拦截出站；目标应用：%s；UID：%s；协议：IPv4/IPv6\n' \
+            "$ACTIVE_BLOCK_PKG" "$ACTIVE_BLOCK_UID"
+        ACTIVE_CONFIG_COUNT=$((ACTIVE_CONFIG_COUNT + 1))
+    else
+        echo "[未开启] 类别：拦截出站"
+    fi
+
+    if [ "$ACTIVE_CONFIG_COUNT" -eq 0 ]; then
+        echo "当前没有已开启的弱网或限速配置。"
+    fi
+    echo
+}
+
 confirm() {
     printf '确认执行？输入 y 确认，其他键取消: '
     IFS= read -r ANSWER || exit 1
@@ -1056,20 +1113,30 @@ if [ "$CLI_WEAK" -eq 1 ]; then
     [ -d "/sys/class/net/$CLI_IFACE" ] || die "Network interface $CLI_IFACE does not exist."
     IFACE="$CLI_IFACE"
 fi
+ALT_SCREEN_ENABLED=0
 ALT_SCREEN_ACTIVE=0
 restore_alternate_screen() {
+    if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+        stty echo </dev/tty 2>/dev/null || echo "无法恢复终端输入回显。" >&2
+    fi
     if [ "$ALT_SCREEN_ACTIVE" -eq 1 ]; then
         printf '\033[?1049l'
         ALT_SCREEN_ACTIVE=0
     fi
 }
-if [ -t 1 ]; then
-    printf '\033[?1049h\033[H'
-    ALT_SCREEN_ACTIVE=1
+if [ "$CLI_WEAK" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
     trap 'restore_alternate_screen' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+        stty echo </dev/tty 2>/dev/null || die "Could not enable terminal input echo."
+    fi
+    # Keep alternate-screen support available, but leave it disabled so terminal scrollback remains usable.
+    if [ "$ALT_SCREEN_ENABLED" -eq 1 ]; then
+        printf '\033[?1049h\033[H'
+        ALT_SCREEN_ACTIVE=1
+    fi
 fi
 : > "$LOG" || die "Could not initialize the script log."
 if [ "$CLI_WEAK" -eq 0 ]; then
@@ -1092,6 +1159,8 @@ if [ "$CLI_WEAK" -eq 1 ]; then
     start_worker "$MODE_TIMED" "$CLI_PKG" "$CLI_LOSS" "$CLI_DELAY" "$CLI_JITTER" "$CLI_DURATION"
     exit 0
 fi
+
+show_active_configurations
 
 while :; do
     echo "===== Network weak simulation (Interface: $IFACE) ====="
