@@ -88,6 +88,10 @@ const char *cmd_setting_adb_enable[] = {"settings", "put", "global", "adb_enable
 const char *cmd_setting_adb_timeout[] = {"settings", "put", "global",
                                          "adb_allowed_connection_time", "0",
                                          nullptr};
+const char *dumpsys_device_idle_enable[] = {"dumpsys", "deviceidle", "disable",nullptr};
+const char *dumpsys_device_idle_disable[] = {"dumpsys", "deviceidle", "enable",nullptr};
+
+
 
 const int MIN_SCHED = sched_get_priority_min(SCHED_FIFO);
 const int MAX_SCHED = sched_get_priority_max(SCHED_FIFO);
@@ -148,18 +152,16 @@ int setting_cgroup_scheduling(const char *cgroup, pid_t pid = 0) {
         fprintf(stderr, "Cgroup path is null\n");
         return -1;
     }
-    char path[256];
-    snprintf(path, sizeof(path), "%s/cgroup.procs", cgroup);
     if (pid == 0) {
         pid = getpid();
     }
-
+    char path[256];
+    snprintf(path, sizeof(path), "%s/cgroup.procs", cgroup);
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) {
         fprintf(stderr, "Failed to open %s: %s\n", path, strerror(errno));
         return -1;
     }
-
     char buf[32];
     int len = snprintf(buf, sizeof(buf), "%d\n", pid);
     if (len < 0 || len >= (int) sizeof(buf)) {
@@ -178,11 +180,38 @@ int setting_cgroup_scheduling(const char *cgroup, pid_t pid = 0) {
     return 0;
 }
 
+int setting_oom_score_adj(pid_t pid = 0) {
+    if (pid == 0) {
+        pid = getpid();
+    }
+    const char* files[] = {"oom_score_adj", "oom_adj"};
+    const char* values[] = {"-1000\n", "-17\n"};
+    char path[128];
+    int result = 0;
+
+    for (int i = 0; i < 2; ++i) {
+        snprintf(path, sizeof(path), "/proc/%d/%s",static_cast<int>(pid), files[i]);
+        int fd = open(path, O_WRONLY | O_CLOEXEC);
+        if (fd < 0) {
+            result = -1;
+            continue;
+        }
+        const size_t size = strlen(values[i]);
+        const ssize_t written = write(fd, values[i], size);
+        close(fd);
+        if (written != static_cast<ssize_t>(size)) {
+            result = -1;
+        }
+    }
+    return result;
+}
+
     void setting_cgroup_high_performance(pid_t pid) {
         setting_cgroup_scheduling("/dev/cpuset/top-app", pid);
         setting_cgroup_scheduling("/dev/cpuctl/top-app", pid);
         setting_cgroup_scheduling("/dev/memcg/system", pid);
         setting_cgroup_scheduling("/sys/fs/cgroup/uid_0/", pid);
+        setting_oom_score_adj(pid);
     }
 
 bool is_server_alive(const char *ip) {
@@ -629,6 +658,7 @@ void improve_adb_daemon_priority() {
         std::cout << "adb_remove_restriction:" << syscall(SYS_gettid) << "\n" << std::endl;
 
     }
+    std::string doze;
     const char *miui_security_center = "com.miui.securitycenter";
     const std::string miui_security_prefs = "/data/data/com.miui.securitycenter/shared_prefs/remote_provider_preferences.xml";
     const char *cmd_am_stop[] = {"am", "force-stop", miui_security_center, nullptr};
@@ -655,6 +685,10 @@ void improve_adb_daemon_priority() {
             execCommand(cmd_adbd_stop);
             execCommand(cmd_adbd_start);
 //            improve_adb_daemon_priority();
+        }
+        spawn_process_sync(dumpsys_device_idle_enable, doze);
+        if(!doze.empty() && doze == "1"){
+            execCommand(dumpsys_device_idle_disable);
         }
         std::this_thread::sleep_for(std::chrono::seconds(sec));
     }
