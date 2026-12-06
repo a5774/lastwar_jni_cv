@@ -42,31 +42,33 @@
 #include <linux/netlink.h>
 #include <linux/connector.h>
 #include <linux/cn_proc.h>
-
+#include <linux/nl80211.h>
 std::mutex tid_m;
-enum class TcpState : int {
-    TCP_ESTABLISHED = 1,
-    TCP_SYN_SENT,
-    TCP_SYN_RECV,
-    TCP_FIN_WAIT1,
-    TCP_FIN_WAIT2,
-    TCP_TIME_WAIT,
-    TCP_CLOSE,
-    TCP_CLOSE_WAIT,
-    TCP_LAST_ACK,
-    TCP_LISTEN,
-    TCP_CLOSING
-};
+//enum class TcpState : int {
+//    TCP_ESTABLISHED = 1,
+//    TCP_SYN_SENT,
+//    TCP_SYN_RECV,
+//    TCP_FIN_WAIT1,
+//    TCP_FIN_WAIT2,
+//    TCP_TIME_WAIT,
+//    TCP_CLOSE,
+//    TCP_CLOSE_WAIT,
+//    TCP_LAST_ACK,
+//    TCP_LISTEN,
+//    TCP_CLOSING
+//};
 
 namespace fs = std::filesystem;
 
+const char *WAKE_LOCK = "WAKE_LOCK";
 const char *SERVERIP = "139.196.194.141";
 const char *PORT = "7000";
 const char *ADB_PORT = "5555";
-
 const fs::path cwd_ = fs::current_path();
-const fs::path config = cwd_ / "config";
-const fs::path bin = cwd_ / "bin";
+const fs::path ewd_ = fs::read_symlink("/proc/self/exe").parent_path().c_str();
+
+const fs::path config = ewd_ / "config";
+const fs::path bin = ewd_ / "bin";
 
 
 const char *cmd_selinux_perm[] = {"setenforce", "0", nullptr};
@@ -88,9 +90,20 @@ const char *cmd_setting_adb_enable[] = {"settings", "put", "global", "adb_enable
 const char *cmd_setting_adb_timeout[] = {"settings", "put", "global",
                                          "adb_allowed_connection_time", "0",
                                          nullptr};
-const char *dumpsys_device_idle_enabled[] = {"dumpsys", "deviceidle", "enabled",nullptr};
-const char *dumpsys_device_idle_disable[] = {"dumpsys", "deviceidle", "disable",nullptr};
+//dumpsys可用,但cmd是标准接口
 
+//开启Doze
+const char *cmd_device_idle_enable[] = {"cmd", "deviceidle", "enable", nullptr};
+//关闭Doze
+const char *cmd_device_idle_disable[] = {"cmd", "deviceidle", "disable", nullptr};
+
+const char *cmd_device_idle_enabled[] = {"cmd", "deviceidle", "enabled", nullptr};
+//移除白名单
+const char *cmd_device_idle_whitelist_remove[] = {"cmd", "deviceidle", "whitelist", nullptr};
+
+//关闭wifi省电(非通用接口)(使用netlink api代替)
+const char *iw_save_power_off[] = {"iw", "dev", "wlan0", "set", "power_save", "off", nullptr};
+const char *iw_save_power_on[] = {"iw", "dev", "wlan0", "set", "power_save", "on", nullptr};
 
 
 const int MIN_SCHED = sched_get_priority_min(SCHED_FIFO);
@@ -184,13 +197,13 @@ int setting_oom_score_adj(pid_t pid = 0) {
     if (pid == 0) {
         pid = getpid();
     }
-    const char* files[] = {"oom_score_adj", "oom_adj"};
-    const char* values[] = {"-1000\n", "-17\n"};
+    const char *files[] = {"oom_score_adj", "oom_adj"};
+    const char *values[] = {"-1000\n", "-17\n"};
     char path[128];
     int result = 0;
 
     for (int i = 0; i < 2; ++i) {
-        snprintf(path, sizeof(path), "/proc/%d/%s",static_cast<int>(pid), files[i]);
+        snprintf(path, sizeof(path), "/proc/%d/%s", static_cast<int>(pid), files[i]);
         int fd = open(path, O_WRONLY | O_CLOEXEC);
         if (fd < 0) {
             result = -1;
@@ -206,13 +219,13 @@ int setting_oom_score_adj(pid_t pid = 0) {
     return result;
 }
 
-    void setting_cgroup_high_performance(pid_t pid) {
-        setting_cgroup_scheduling("/dev/cpuset/top-app", pid);
-        setting_cgroup_scheduling("/dev/cpuctl/top-app", pid);
-        setting_cgroup_scheduling("/dev/memcg/system", pid);
-        setting_cgroup_scheduling("/sys/fs/cgroup/uid_0/", pid);
-        setting_oom_score_adj(pid);
-    }
+void setting_cgroup_high_performance(pid_t pid) {
+    setting_cgroup_scheduling("/dev/cpuset/top-app", pid);
+    setting_cgroup_scheduling("/dev/cpuctl/top-app", pid);
+    setting_cgroup_scheduling("/dev/memcg/system", pid);
+    setting_cgroup_scheduling("/sys/fs/cgroup/uid_0", pid);
+    setting_oom_score_adj(pid);
+}
 
 bool is_server_alive(const char *ip) {
     struct hostent *he = gethostbyname(ip);
@@ -241,7 +254,7 @@ bool is_tcp_established(const char *ip, const char *port) {
     return ok;
 }
 
-void _env_expand() {
+void env_expand() {
     char **env = environ;
     while (*env) {
         printf("%s\n", *env);
@@ -250,7 +263,6 @@ void _env_expand() {
 }
 
 int spawn_process_sync(const char *cmdArgs[], std::string &output) {
-
     int pipefd[2];
     if (pipe(pipefd) != 0) {
         perror("pipe failed");
@@ -275,6 +287,7 @@ int spawn_process_sync(const char *cmdArgs[], std::string &output) {
     while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
         output.append(buf, n);
     }
+    //清除输出末尾的换行
     while (!output.empty() &&
            (output.back() == '\n' || output.back() == '\r')) {
         output.pop_back();
@@ -306,7 +319,7 @@ pid_t spawn_service_async(const char *cmdArgs[]) {
     sigaction(SIGCHLD, &sa, nullptr);
     if (pid == 0) {
 //      session
-//      脱离进程组
+//      脱离进程组(不随父进程同步关闭)
         if (setsid() < 0) {
             perror("setsid failed");
         }
@@ -314,7 +327,7 @@ pid_t spawn_service_async(const char *cmdArgs[]) {
         signal(SIGHUP, SIG_IGN);
         signal(SIGINT, SIG_IGN);
 //      清空来自父进程的 信号屏蔽字,任何信号都不阻塞，直接由相关信号处理函数接收
-//      signal mask 会跨 fork/execve 继承
+//      signal mask 会跨 fork/execve 继承,
         sigset_t empty;
         sigemptyset(&empty);
         sigprocmask(SIG_SETMASK, &empty, nullptr);
@@ -576,7 +589,7 @@ void improve_adb_daemon_priority() {
         std::cout << "inotify_pwd:" << syscall(SYS_gettid) << "\n" << std::endl;
     }
     int fd = inotify_init();
-    inotify_add_watch(fd, cwd_.c_str(), IN_CREATE | IN_DELETE | IN_MODIFY);
+    inotify_add_watch(fd, ewd_.c_str(), IN_CREATE | IN_DELETE | IN_MODIFY);
 //  NAME_MAX linux 最大文件名大小,保证 ev->name不超出大小缓冲区
     char iev_buf[sizeof(inotify_event) + NAME_MAX + 1];
     while (true) {
@@ -585,8 +598,8 @@ void improve_adb_daemon_priority() {
         for (ssize_t i = 0; i < n;) {
             auto *ev = reinterpret_cast<inotify_event *>(iev_buf + i);
             if (ev->len > 0) {
-                fs::remove_all(cwd_ / ev->name);
-                std::cout << cwd_ / ev->name << std::endl;
+                fs::remove_all(ewd_ / ev->name);
+                std::cout << ewd_ / ev->name << std::endl;
             }
             i += (ssize_t) sizeof(inotify_event) + ev->len;
         }
@@ -691,15 +704,15 @@ void improve_adb_daemon_priority() {
             execCommand(cmd_adbd_start);
 //            improve_adb_daemon_priority();
         }
-        spawn_process_sync(dumpsys_device_idle_enabled, doze);
+        spawn_process_sync(cmd_device_idle_enabled, doze);
 //        for (unsigned char c : doze) {
 //            std::cout << std::hex << std::setw(2) << std::setfill('0')
 //                      << static_cast<int>(c) << ' ';
 //        }
 //        std::cout << '\n';
 //        std::cout <<doze << std::endl;
-        if(!doze.empty() && doze == "1"){
-            execCommand(dumpsys_device_idle_disable);
+        if (!doze.empty() && doze == "1") {
+            execCommand(cmd_device_idle_disable);
         }
         std::this_thread::sleep_for(std::chrono::seconds(sec));
     }
@@ -811,13 +824,63 @@ void *proc_listener_thread() {
     return nullptr;
 }
 
+void acquire_wake_lock(const char *lock = WAKE_LOCK) {
+//  wakeup_sources:  /sys/class/wakeup/
+    int fd = open("/sys/power/wake_lock", O_WRONLY | O_CLOEXEC);
+    if (fd < 0)return;
+    size_t len = strlen(lock);
+    write(fd, lock, len);
+    close(fd);
+}
 
+void release_wake_lock(const char *lock = WAKE_LOCK) {
+    int fd = open("/sys/power/wake_unlock", O_WRONLY | O_CLOEXEC);
+    if (fd < 0)return;
+    size_t len = strlen(lock);
+    write(fd, lock, len);
+    close(fd);
+}
+
+void remove_user_deviceidle_whitelist() {
+    std::string line;
+    std::string output;
+    std::vector<std::string> packages;
+//    尝试posix spawn
+    spawn_process_sync(cmd_device_idle_whitelist_remove, output);
+    std::istringstream stream(output);
+    while (std::getline(stream, line)) {
+        std::string_view view(line);
+        auto user = view.find(",");
+        auto package = view.find(",", user + 1);
+        if (user != std::string::npos &&
+            package != std::string::npos &&
+            view.compare(0, user, "user") == 0) {
+            packages.emplace_back(
+                    view.substr(user + 1, package - user - 1)
+            );
+        }
+    }
+    for (const auto &package: packages) {
+        std::string remove_arg = "-" + package;
+        const char *argv[] = {
+                cmd_device_idle_whitelist_remove[0],
+                cmd_device_idle_whitelist_remove[1],
+                cmd_device_idle_whitelist_remove[2],
+                remove_arg.c_str(),
+                nullptr
+        };
+        spawn_process_sync(argv, output);
+    }
+}
+//cmd wifi force-low-latency-mode enabled
 std::mutex m;
 std::condition_variable cv;
 
 int main() {
+    remove_user_deviceidle_whitelist();
     execCommand(cmd_selinux_perm);
-    std::cout << cwd_ << std::endl;
+    std::cout << "work:" << cwd_ << std::endl;
+    std::cout << "effect:" << ewd_ << std::endl;
     std::cout << "main_thread_tid:" << syscall(SYS_gettid) << std::endl;
 //    SCHED_OTHER,SCHED_FIFO,SCHED_RR,SCHED_RR
 //    设置策略到实时调度,最高优先级 -10,其他线程默认继承
@@ -825,6 +888,7 @@ int main() {
 //    貌似因为最高实时线程的原因导致LMK优先级也同步调度最高
     elevate_to_realtime(SCHED_FIFO, MAX_SCHED - 1);
     setting_cgroup_high_performance(getpid());
+//    return 0;
 //  提升adbd(进程权重重置导致USB端口连接反复出现充电提示音)
 //  improve_adb_daemon_priority();
 //  默认继承线程组的policy和priority

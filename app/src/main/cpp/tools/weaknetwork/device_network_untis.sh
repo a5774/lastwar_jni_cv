@@ -667,6 +667,90 @@ select_network_interface() {
     echo "已选择网卡：$IFACE"
 }
 
+show_network_data_mode() {
+    echo "===== 当前数据模式 ====="
+    CONNECTIVITY_DUMP="$(dumpsys connectivity 2>/dev/null)" || CONNECTIVITY_DUMP=""
+    if [ -z "$CONNECTIVITY_DUMP" ]; then
+        echo "无法读取默认网络状态。"
+        echo
+        return 0
+    fi
+
+    ACTIVE_NETWORK_ID="$(printf '%s\n' "$CONNECTIVITY_DUMP" |
+        awk '/^Active default network:/ { print $NF; exit }')"
+    if [ -z "$ACTIVE_NETWORK_ID" ]; then
+        echo "当前没有活动的默认网络。"
+        echo
+        return 0
+    fi
+
+    ACTIVE_NETWORK_KIND="$(printf '%s\n' "$CONNECTIVITY_DUMP" |
+        awk -v id="$ACTIVE_NETWORK_ID" '
+            index($0, "NetworkAgentInfo{network{" id "}") {
+                if (index($0, "Transports: WIFI") || index($0, "ni{WIFI CONNECTED")) {
+                    print "wifi"
+                    exit
+                }
+                if (index($0, "Transports: CELLULAR") ||
+                    index($0, "ni{MOBILE CONNECTED") ||
+                    index($0, "ni{CELLULAR CONNECTED")) {
+                    print "cellular"
+                    exit
+                }
+                print "other"
+                exit
+            }
+        ')"
+
+    case "$ACTIVE_NETWORK_KIND" in
+        wifi)
+            WIFI_STATUS="$(cmd wifi status 2>/dev/null)" || WIFI_STATUS=""
+            WIFI_SSID="$(printf '%s\n' "$WIFI_STATUS" | awk '
+                {
+                    line=$0
+                    if (line ~ /[Ww][Ii][Ff][Ii] is connected to "/) {
+                        sub(/^.*connected to "/, "", line)
+                        sub(/".*$/, "", line)
+                        print line
+                        exit
+                    }
+                    if (line ~ /SSID: "/) {
+                        sub(/^.*SSID: "/, "", line)
+                        sub(/".*$/, "", line)
+                        if (line != "" && line != "<unknown ssid>") {
+                            print line
+                            exit
+                        }
+                    }
+                }
+            ')"
+            if [ -n "$WIFI_SSID" ]; then
+                printf '模式：Wi-Fi；SSID：%s\n\n' "$WIFI_SSID"
+            else
+                echo "模式：Wi-Fi；SSID：无法读取。"
+                echo
+            fi
+            ;;
+        cellular)
+            OPERATOR_CODES="$(getprop gsm.operator.numeric 2>/dev/null)"
+            OPERATOR_CODE="$(printf '%s\n' "$OPERATOR_CODES" |
+                awk -F, '{ for (i = 1; i <= NF; i++) if ($i != "") { print $i; exit } }')"
+            if [ -z "$OPERATOR_CODE" ]; then
+                echo "模式：移动数据；运营商代号：无法读取。"
+                echo
+            else
+                printf '模式：移动数据；运营商代号：%s\n\n' "$OPERATOR_CODE"
+            fi
+            ;;
+        other)
+            printf '默认网络类型：其他（网络 ID %s），不是 Wi-Fi 或移动数据。\n\n' "$ACTIVE_NETWORK_ID"
+            ;;
+        *)
+            printf '无法确定默认网络类型（网络 ID %s）。\n\n' "$ACTIVE_NETWORK_ID"
+            ;;
+    esac
+}
+
 show_active_configurations() {
     echo "===== 已启用配置（当前选择网卡：$IFACE）====="
     ACTIVE_CONFIG_COUNT=0
@@ -1160,6 +1244,7 @@ if [ "$CLI_WEAK" -eq 1 ]; then
     exit 0
 fi
 
+show_network_data_mode
 show_active_configurations
 
 while :; do

@@ -31,7 +31,7 @@
 3. 清空本次运行的 `device_network_untis.log`，启动应用缓存刷新子进程；主 shell 不等待刷新，子进程错误追加到主日志。
 4. `show_scheduling_info` 显示前台菜单进程的 `/proc` 和 cgroup 信息。
 5. `select_network_interface` 枚举网卡、推断默认接口并读取用户选择。
-6. 调用 `show_active_configurations` 汇总当前持久化的弱网/限速状态及独立的出站拦截状态，然后进入菜单循环；仅在备用屏幕启用时清屏。
+6. 调用 `show_network_data_mode` 识别默认网络的 Wi-Fi/移动数据类型并显示 SSID/运营商代号，再由 `show_active_configurations` 汇总已启用配置，然后进入菜单循环；仅在备用屏幕启用时清屏。
 7. 按菜单选项调用相应函数；输入使用 `IFS= read -r`，不通过 `eval` 执行用户输入。
 
 脚本以内部参数 `__worker` 再次启动时，会在主菜单初始化之前进入 worker 分支，执行 `run_worker` 后退出。因此 worker 不会重新显示菜单，也不会重复启动应用缓存刷新。
@@ -165,6 +165,7 @@ worker 只接受能够识别并恢复的根 qdisc：`mq`、`pfifo_fast`、`fq_co
 | `die` | 输出错误并退出 |
 | `valid_uint`、`normalize_duration`、`validate_params`、`validate_rate` | 校验整数、将持续时间 0 转为无限时长、校验弱网参数和限速范围 |
 | `select_network_interface` | 枚举网卡，推断默认接口并读取用户选择 |
+| `show_network_data_mode` | 按活动默认网络 transport 显示 Wi-Fi SSID 或移动数据运营商代号 |
 | `show_active_configurations` | 网卡确定后，按弱网/限速类别显示目标应用和状态；出站拦截单独显示 |
 | `select_app_package` | 从缓存快照显示应用列表并返回所选包名 |
 | `refresh_app_cache` | 后台构建包名/显示名缓存，完成后原子替换 |
