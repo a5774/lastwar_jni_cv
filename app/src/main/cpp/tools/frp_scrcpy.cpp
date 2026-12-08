@@ -43,20 +43,16 @@
 #include <linux/connector.h>
 #include <linux/cn_proc.h>
 #include <linux/nl80211.h>
+
 std::mutex tid_m;
-//enum class TcpState : int {
-//    TCP_ESTABLISHED = 1,
-//    TCP_SYN_SENT,
-//    TCP_SYN_RECV,
-//    TCP_FIN_WAIT1,
-//    TCP_FIN_WAIT2,
-//    TCP_TIME_WAIT,
-//    TCP_CLOSE,
-//    TCP_CLOSE_WAIT,
-//    TCP_LAST_ACK,
-//    TCP_LISTEN,
-//    TCP_CLOSING
-//};
+
+struct FrpConnectEvent {
+    std::string header;
+    std::map<std::string, std::string> fields;
+};
+
+
+typedef void (*FrpConnectCallback)(const FrpConnectEvent &event, const int action);
 
 namespace fs = std::filesystem;
 
@@ -72,6 +68,7 @@ const fs::path bin = ewd_ / "bin";
 
 
 const char *cmd_selinux_perm[] = {"setenforce", "0", nullptr};
+const char *cmd_selinux_force[] = {"setenforce", "1", nullptr};
 const char *cmd_selinux_stat[] = {"getenforce", nullptr};
 const char *cmd_adbd_stop[] = {"stop", "adbd", nullptr};
 const char *cmd_adbd_start[] = {"start", "adbd", nullptr};
@@ -102,7 +99,9 @@ const char *cmd_device_idle_enabled[] = {"cmd", "deviceidle", "enabled", nullptr
 const char *cmd_device_idle_whitelist_remove[] = {"cmd", "deviceidle", "whitelist", nullptr};
 
 //关闭wifi省电(非通用接口)(使用netlink api代替)
+//cmd wifi force-low-latency-mode enabled
 const char *iw_save_power_off[] = {"iw", "dev", "wlan0", "set", "power_save", "off", nullptr};
+
 const char *iw_save_power_on[] = {"iw", "dev", "wlan0", "set", "power_save", "on", nullptr};
 
 
@@ -161,10 +160,6 @@ void sched_priority(int pid) {
 
 //cgroup v1
 int setting_cgroup_scheduling(const char *cgroup, pid_t pid = 0) {
-    if (!cgroup) {
-        fprintf(stderr, "Cgroup path is null\n");
-        return -1;
-    }
     if (pid == 0) {
         pid = getpid();
     }
@@ -172,20 +167,16 @@ int setting_cgroup_scheduling(const char *cgroup, pid_t pid = 0) {
     snprintf(path, sizeof(path), "%s/cgroup.procs", cgroup);
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) {
-        fprintf(stderr, "Failed to open %s: %s\n", path, strerror(errno));
         return -1;
     }
     char buf[32];
     int len = snprintf(buf, sizeof(buf), "%d\n", pid);
     if (len < 0 || len >= (int) sizeof(buf)) {
-        fprintf(stderr, "PID conversion failed\n");
         close(fd);
         return -1;
     }
     ssize_t written = write(fd, buf, len);
     if (written != len) {
-        fprintf(stderr, "Failed to write PID %d to %s: %s\n",
-                pid, path, strerror(errno));
         close(fd);
         return -1;
     }
@@ -262,7 +253,7 @@ void env_expand() {
     }
 }
 
-int spawn_process_sync(const char *cmdArgs[], std::string &output) {
+int exec_process_sync(const char *cmdArgs[], std::string &output) {
     int pipefd[2];
     if (pipe(pipefd) != 0) {
         perror("pipe failed");
@@ -278,6 +269,7 @@ int spawn_process_sync(const char *cmdArgs[], std::string &output) {
         dup2(pipefd[1], STDOUT_FILENO);
         dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[1]);
+        setenv("PATH", "/system/bin", 1);
         execvpe(cmdArgs[0], const_cast<char *const *>(cmdArgs), environ);
         _exit(1);
     }
@@ -299,8 +291,54 @@ int spawn_process_sync(const char *cmdArgs[], std::string &output) {
 }
 
 
-pid_t spawn_service_async(const char *cmdArgs[]) {
-    if (cmdArgs == nullptr || cmdArgs[0] == nullptr) {
+int spawn_process_sync(const char *cmdArgs[], std::string &output) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        return -1;
+    }
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+    pid_t pid;
+    int result = posix_spawnp(&pid, cmdArgs[0], &actions, nullptr,
+                              const_cast<char *const *>(cmdArgs), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(pipefd[1]);
+    if (result != 0) {
+        close(pipefd[0]);
+        return -1;
+    }
+    char buffer[256];
+    ssize_t count;
+    while ((count = read(pipefd[0], buffer, sizeof(buffer))) > 0) {
+        output.append(buffer, static_cast<size_t>(count));
+    }
+    close(pipefd[0]);
+    int status;
+    waitpid(pid, &status, 0);
+    while (!output.empty() &&
+           (output.back() == '\n' || output.back() == '\r')) {
+        output.pop_back();
+    }
+    std::cout << output << std::endl;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+
+pid_t spawn_service_async(const char *full_cmdArgs[]) {
+    /* 子进程已经拥有独立 PID
+       子进程继承父进程的环境变量
+       子进程继承父进程的文件描述符
+       子进程继承父进程的工作目录
+       子进程继承父进程的信号屏蔽字*/
+    if (full_cmdArgs == nullptr || full_cmdArgs[0] == nullptr) {
         errno = EINVAL;
         return -1;
     }
@@ -340,7 +378,9 @@ pid_t spawn_service_async(const char *cmdArgs[]) {
             dup2(fd, STDERR_FILENO);
             if (fd > STDERR_FILENO) close(fd);
         }
-        if (execve(cmdArgs[0], const_cast<char *const *>(cmdArgs), environ) < 0) {
+//      execve,p,l和posix_spawn,p中提供的envp参数仅作用于新的子进程
+//      对于提供file参数不为绝对路径时,通过setenv修改当前进程的env或path
+        if (execve(full_cmdArgs[0], const_cast<char *const *>(full_cmdArgs), environ) < 0) {
             perror("execve failed");
             _exit(127);
         }
@@ -371,14 +411,14 @@ int execCommand(const char *cmdArgs[]) {
     return 0;
 }
 
-std::string decToHex(const char *str) {
+std::string dec_to_hex(const char *str) {
     int value = std::stoi(str, nullptr, 10);
     char buf[9];
     snprintf(buf, sizeof(buf), "%04X", value);
     return buf;
 }
 
-std::string ipToHex(const std::string &ip) {
+std::string ip_to_hex(const std::string &ip) {
     struct in_addr addr{};
 //    inet_aton(ip.c_str(), &addr);
 //    pre to net
@@ -424,7 +464,7 @@ static bool isNumeric(const char *s) {
     return true;
 }
 
-std::vector<pid_t> findProcessByCmd(const char *process_name) {
+std::vector<pid_t> find_process_by_cmd(const char *process_name) {
     std::vector<pid_t> pid_th;
     DIR *dir = opendir("/proc");
     if (!dir) return pid_th;
@@ -451,7 +491,7 @@ std::vector<pid_t> findProcessByCmd(const char *process_name) {
     return pid_th;
 }
 
-bool isPackageInstalled(const char *package_name) {
+bool is_package_installed(const char *package_name) {
     char path[256];
     struct stat st{};
     snprintf(path, sizeof(path), "/data/data/%s", package_name);
@@ -487,6 +527,7 @@ int cp_adbkeys_authorize(const std::string &adb_keys, const std::string &ADB_KEY
         close(fd);
         return 1;
     }
+//  对于非伪控制文件建议使用fsync
     fsync(fd_);
     fchown(fd_, 1000, 2000);
     close(fd_);
@@ -573,7 +614,7 @@ int miui_security_restriction(const std::string &prefs) {
 }
 
 void improve_adb_daemon_priority() {
-    std::vector<pid_t> pids = findProcessByCmd("adbd");
+    std::vector<pid_t> pids = find_process_by_cmd("adbd");
     if (!pids.empty()) {
         for (auto pid: pids) {
             printf("adb_daemon:%d\n", pid);
@@ -613,22 +654,15 @@ void improve_adb_daemon_priority() {
         std::lock_guard<std::mutex> lock(tid_m);
         std::cout << "check_relay_network:" << syscall(SYS_gettid) << "\n" << std::endl;
     }
-    std::string selinux;
     const std::string frp = bin / "frpc";
     const std::string frp_ini = config / "frpc.ini";
-    const std::string hex_ip = ipToHex(SERVERIP);
-    const std::string hex_port = decToHex(PORT);
+    const std::string hex_ip = ip_to_hex(SERVERIP);
+    const std::string hex_port = dec_to_hex(PORT);
     const char *cmd[] = {frp.c_str(), "-c", frp_ini.c_str(), nullptr};
     const char *pkill[] = {"pkill", "frpc", nullptr};
 //    pid_t pid;
     while (true) {
         if (is_server_alive(SERVERIP) && !is_frp_established(hex_ip, hex_port)) {
-            /*auto pids = findProcessByCmd("frpc");
-            if (!pids.empty()) {
-                std::for_each(pids.begin(), pids.end(), [&](const auto &pid) {
-                    kill(pid, SIGKILL);
-                });
-            }*/
             execCommand(pkill);
             pid_t pid = spawn_service_async(cmd);
             setting_cgroup_high_performance(pid);
@@ -641,14 +675,6 @@ void improve_adb_daemon_priority() {
             execCommand(cmd_am_airplane);
             execCommand(cmd_cmd_airplane);
             execCommand(cmd_setting_airplane);
-        }
-        if (!selinux.empty()) {
-            selinux.clear();
-        }
-        spawn_process_sync(cmd_selinux_stat, selinux);
-        std::cout << '\n';
-        if (!selinux.empty() && selinux == "Enforcing") {
-            execCommand(cmd_selinux_perm);
         }
         std::this_thread::sleep_for(std::chrono::seconds(sec));
     }
@@ -676,14 +702,13 @@ void improve_adb_daemon_priority() {
         std::cout << "adb_remove_restriction:" << syscall(SYS_gettid) << "\n" << std::endl;
 
     }
-    std::string doze;
     const char *miui_security_center = "com.miui.securitycenter";
     const std::string miui_security_prefs = "/data/data/com.miui.securitycenter/shared_prefs/remote_provider_preferences.xml";
     const char *cmd_am_stop[] = {"am", "force-stop", miui_security_center, nullptr};
 //    const char *cmd_pm_suspend[] = {"pm", "suspend", miui_security_center, nullptr};
 //    const char *cmd_pm_hide[] = {"pm", "hide", miui_security_center, nullptr};
     while (true) {
-        if (isPackageInstalled(miui_security_center)) {
+        if (is_package_installed(miui_security_center)) {
             miui_security_restriction(miui_security_prefs);
             execCommand(cmd_am_stop);
         }
@@ -703,16 +728,6 @@ void improve_adb_daemon_priority() {
             execCommand(cmd_adbd_stop);
             execCommand(cmd_adbd_start);
 //            improve_adb_daemon_priority();
-        }
-        spawn_process_sync(cmd_device_idle_enabled, doze);
-//        for (unsigned char c : doze) {
-//            std::cout << std::hex << std::setw(2) << std::setfill('0')
-//                      << static_cast<int>(c) << ' ';
-//        }
-//        std::cout << '\n';
-//        std::cout <<doze << std::endl;
-        if (!doze.empty() && doze == "1") {
-            execCommand(cmd_device_idle_disable);
         }
         std::this_thread::sleep_for(std::chrono::seconds(sec));
     }
@@ -824,12 +839,181 @@ void *proc_listener_thread() {
     return nullptr;
 }
 
+static bool parse_tcp_state_event(const std::string &line,
+                                  FrpConnectEvent *event) {
+    const std::string marker = "inet_sock_set_state:";
+    std::string::size_type event_position = line.find(marker);
+    if (event_position == std::string::npos) {
+        return false;
+    }
+
+    event->header = line.substr(0, event_position);
+    std::istringstream input(line.substr(event_position + marker.size()));
+    std::string token;
+    while (input >> token) {
+        std::string::size_type separator = token.find('=');
+        if (separator != std::string::npos) {
+            event->fields[token.substr(0, separator)] =
+                    token.substr(separator + 1);
+        }
+    }
+    return !event->fields.empty();
+}
+
+static bool matches_ip(const FrpConnectEvent &event, const char *ipv4_field,
+                       const char *ipv6_field, const std::string &ip) {
+    auto ipv4 = event.fields.find(ipv4_field);
+//    find失败返回end()
+    if (ipv4 != event.fields.end() && ipv4->second == ip) {
+        return true;
+    }
+
+    auto ipv6 = event.fields.find(ipv6_field);
+    return ipv6 != event.fields.end() &&
+           (ipv6->second == ip || ipv6->second.find(ip) != std::string::npos);
+}
+
+static bool is_established(const std::string &state) {
+    return !state.empty() && (state == "TCP_ESTABLISHED" || state == "1");
+}
+
+
+static int write_tracefs_control(const char *path, const char *value, size_t length) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t offset = 0;
+    while (offset < length) {
+        ssize_t count = write(fd, value + offset, length - offset);
+        if (count <= 0) {
+            close(fd);
+            return -1;
+        }
+        offset += static_cast<size_t>(count);
+    }
+    if (close(fd) < 0) return -1;
+    return 0;
+}
+
+static int cleanup_tracefs_instance(const char *instance_dir,
+                                    const char *enable_path,
+                                    const char *filter_path) {
+    int result = 0;
+    if (write_tracefs_control(enable_path, "0\n", 2) < 0) {
+        result = -1;
+    }
+    if (write_tracefs_control(filter_path, "0\n", 2) < 0) {
+        result = -1;
+    }
+    if (rmdir(instance_dir) < 0) {
+        result = -1;
+    }
+    return result;
+}
+
+void listen_tcp_established(unsigned short port, FrpConnectCallback on_event) {
+    {
+        std::lock_guard<std::mutex> lock(tid_m);
+        std::cout << "listen_tcp_established:" << syscall(SYS_gettid) << "\n" << std::endl;
+    }
+    // Keep this listener's event settings and trace buffer separate from the
+    // system-wide tracefs configuration.
+    char instance_dir[128];
+    int instance_len = snprintf(instance_dir, sizeof(instance_dir),
+                                "/sys/kernel/tracing/instances/frp_estab_%ld",
+                                static_cast<long>(getpid()));
+    if (instance_len < 0 || static_cast<size_t>(instance_len) >= sizeof(instance_dir)) {
+        return;
+    }
+    if (mkdir(instance_dir, 0755) < 0) return;
+    char event_dir[192];
+    int event_dir_len = snprintf(
+            event_dir, sizeof(event_dir),
+            "%s/events/sock/inet_sock_set_state", instance_dir);
+    if (event_dir_len < 0 ||
+        static_cast<size_t>(event_dir_len) >= sizeof(event_dir)) {
+        rmdir(instance_dir);
+        return;
+    }
+    char filter[128];
+    // TCP_ESTABLISHED is state 1; match the requested port at either endpoint.
+    int filter_len = snprintf(filter, sizeof(filter),
+                              "(newstate == 1 || oldstate == 1) && (sport == %u)\n",
+                              static_cast<unsigned int>(port));
+    if (filter_len < 0 || static_cast<size_t>(filter_len) >= sizeof(filter)) {
+        rmdir(instance_dir);
+        return;
+    }
+    char filter_path[224];
+    char enable_path[224];
+    char trace_pipe_path[160];
+    int filter_path_len = snprintf(filter_path, sizeof(filter_path), "%s/filter", event_dir);
+    int enable_path_len = snprintf(enable_path, sizeof(enable_path), "%s/enable", event_dir);
+    int trace_pipe_path_len = snprintf(trace_pipe_path, sizeof(trace_pipe_path), "%s/trace_pipe",
+                                       instance_dir);
+    if (filter_path_len < 0 ||
+        static_cast<size_t>(filter_path_len) >= sizeof(filter_path) ||
+        enable_path_len < 0 ||
+        static_cast<size_t>(enable_path_len) >= sizeof(enable_path) ||
+        trace_pipe_path_len < 0 ||
+        static_cast<size_t>(trace_pipe_path_len) >= sizeof(trace_pipe_path)) {
+        rmdir(instance_dir);
+        return;
+    }
+    if (write_tracefs_control(filter_path, filter, static_cast<size_t>(filter_len)) < 0) {
+        cleanup_tracefs_instance(instance_dir, enable_path, filter_path);
+        return;
+    }
+    int trace_pipe = open(trace_pipe_path, O_RDONLY | O_CLOEXEC);
+    if (trace_pipe < 0) {
+        cleanup_tracefs_instance(instance_dir, enable_path, filter_path);
+        return;
+    }
+    if (write_tracefs_control(enable_path, "1\n", 2) < 0) {
+        close(trace_pipe);
+        cleanup_tracefs_instance(instance_dir, enable_path, filter_path);
+        return;
+    }
+    char buffer[1024];
+    std::string pending;
+    for (;;) {
+        ssize_t count = read(trace_pipe, buffer, sizeof(buffer));
+        if (count <= 0) {
+            return;
+            break;
+        }
+        pending.append(buffer, static_cast<size_t>(count));
+        std::string::size_type newline;
+        while ((newline = pending.find('\n')) != std::string::npos) {
+            std::string line = pending.substr(0, newline);
+            pending.erase(0, newline + 1);
+            FrpConnectEvent event;
+            if (!parse_tcp_state_event(line, &event) ||
+                !matches_ip(event, "daddr", "daddrv6", "127.0.0.1") ||
+                !matches_ip(event, "saddr", "saddrv6", "127.0.0.1")
+                    ) {
+                continue;
+            }
+            if (auto it = event.fields.find("newstate");it != event.fields.end()) {
+                on_event(event, is_established((it->second)));
+
+            }
+        }
+    }
+    if (close(trace_pipe) < 0) {
+        return;
+    }
+    if (cleanup_tracefs_instance(instance_dir, enable_path, filter_path) < 0) {
+        return;
+    }
+}
+
 void acquire_wake_lock(const char *lock = WAKE_LOCK) {
 //  wakeup_sources:  /sys/class/wakeup/
     int fd = open("/sys/power/wake_lock", O_WRONLY | O_CLOEXEC);
     if (fd < 0)return;
     size_t len = strlen(lock);
-    write(fd, lock, len);
+    ssize_t written = write(fd, lock, len);
+    if (written != len) return;
     close(fd);
 }
 
@@ -837,7 +1021,8 @@ void release_wake_lock(const char *lock = WAKE_LOCK) {
     int fd = open("/sys/power/wake_unlock", O_WRONLY | O_CLOEXEC);
     if (fd < 0)return;
     size_t len = strlen(lock);
-    write(fd, lock, len);
+    ssize_t written = write(fd, lock, len);
+    if (written != len) return;
     close(fd);
 }
 
@@ -872,13 +1057,33 @@ void remove_user_deviceidle_whitelist() {
         spawn_process_sync(argv, output);
     }
 }
-//cmd wifi force-low-latency-mode enabled
+
+
+void handle_tcp_event(const FrpConnectEvent &event,
+                      const int action) {
+//    const auto family = event.fields.find("family");
+//    const auto family = event.fields.find("family");
+    if (action == TCP_ESTABLISHED) {
+        std::cout << "TCP_ESTABLISHED" << std::endl;
+        acquire_wake_lock();
+        execCommand(cmd_selinux_perm);
+        execCommand(iw_save_power_off);
+        execCommand(cmd_device_idle_disable);
+        remove_user_deviceidle_whitelist();
+        return;
+    }
+    release_wake_lock();
+    execCommand(iw_save_power_on);
+    execCommand(cmd_selinux_force);
+    execCommand(cmd_device_idle_enable);
+}
+
 std::mutex m;
 std::condition_variable cv;
 
 int main() {
-    remove_user_deviceidle_whitelist();
-    execCommand(cmd_selinux_perm);
+//    listen_tcp_established(5555, handle_tcp_event);
+//    remove_user_deviceidle_whitelist();
     std::cout << "work:" << cwd_ << std::endl;
     std::cout << "effect:" << ewd_ << std::endl;
     std::cout << "main_thread_tid:" << syscall(SYS_gettid) << std::endl;
@@ -905,6 +1110,8 @@ int main() {
 //  移除系统相关限制
     std::thread t4(adb_remove_restriction, 1 * 60 * 60);
     t4.detach();
+    std::thread t5(listen_tcp_established, 5555, handle_tcp_event);
+    t5.detach();
     std::unique_lock<std::mutex> lock(m);
     cv.wait(lock);
     return 0;
