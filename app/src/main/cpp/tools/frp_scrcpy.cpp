@@ -103,6 +103,7 @@ const char *cmd_device_idle_whitelist_remove[] = {"cmd", "deviceidle", "whitelis
 const char *iw_save_power_off[] = {"iw", "dev", "wlan0", "set", "power_save", "off", nullptr};
 
 const char *iw_save_power_on[] = {"iw", "dev", "wlan0", "set", "power_save", "on", nullptr};
+const char *iw_get_save_power[] = {"iw", "dev", "wlan0", "get", "power_save", nullptr};
 
 
 const int MIN_SCHED = sched_get_priority_min(SCHED_FIFO);
@@ -327,7 +328,7 @@ int spawn_process_sync(const char *cmdArgs[], std::string &output) {
            (output.back() == '\n' || output.back() == '\r')) {
         output.pop_back();
     }
-    std::cout << output << std::endl;
+//    std::cout << output << std::endl;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
@@ -675,7 +676,9 @@ void improve_adb_daemon_priority() {
             execCommand(cmd_am_airplane);
             execCommand(cmd_cmd_airplane);
             execCommand(cmd_setting_airplane);
+            execCommand(iw_save_power_off);
         }
+//        exec_process_sync(iw_get_save_power,out);
         std::this_thread::sleep_for(std::chrono::seconds(sec));
     }
 }
@@ -1013,16 +1016,23 @@ void acquire_wake_lock(const char *lock = WAKE_LOCK) {
     if (fd < 0)return;
     size_t len = strlen(lock);
     ssize_t written = write(fd, lock, len);
-    if (written != len) return;
+    if (written == len) {
+        fprintf(stdout, "written %s >> wake_lock\n", WAKE_LOCK);
+        fflush(stdout);
+    }
+
     close(fd);
 }
 
-void release_wake_lock(const char *lock = WAKE_LOCK) {
+void release_wake_lock(const char *unlock = WAKE_LOCK) {
     int fd = open("/sys/power/wake_unlock", O_WRONLY | O_CLOEXEC);
     if (fd < 0)return;
-    size_t len = strlen(lock);
-    ssize_t written = write(fd, lock, len);
-    if (written != len) return;
+    size_t len = strlen(unlock);
+    ssize_t written = write(fd, unlock, len);
+    if (written == len) {
+        fprintf(stdout, "written %s >> wake_unlock\n", WAKE_LOCK);
+        fflush(stdout);
+    }
     close(fd);
 }
 
@@ -1058,13 +1068,17 @@ void remove_user_deviceidle_whitelist() {
     }
 }
 
-
+//iw dev wlan0 set power_save on
+//iw dev wlan0 get power_save
+//cmd deviceidle enabled
+//getenforce
+//cat /sys/power/wake_unlock
+//cat /sys/power/wake_lock
 void handle_tcp_event(const FrpConnectEvent &event,
                       const int action) {
 //    const auto family = event.fields.find("family");
 //    const auto family = event.fields.find("family");
     if (action == TCP_ESTABLISHED) {
-        std::cout << "TCP_ESTABLISHED" << std::endl;
         acquire_wake_lock();
         execCommand(cmd_selinux_perm);
         execCommand(iw_save_power_off);
@@ -1077,9 +1091,10 @@ void handle_tcp_event(const FrpConnectEvent &event,
     execCommand(cmd_selinux_force);
     execCommand(cmd_device_idle_enable);
 }
-
 std::mutex m;
 std::condition_variable cv;
+
+//dd if=/dev/zero of=/proc/26033/mem bs=4096 seek=$((0x9e7ff000 / 4096)) count=1
 
 int main() {
 //    listen_tcp_established(5555, handle_tcp_event);

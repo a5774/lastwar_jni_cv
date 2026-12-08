@@ -355,6 +355,8 @@ clear_all_state() {
         "$APP_CACHE_FILE".packages.tmp.* \
         "$APP_CACHE_FILE".rows.tmp.* \
         "$APP_CACHE_FILE".tmp.* \
+        "$APP_CACHE_FILE".uids.tmp.* \
+        "$APP_CACHE_FILE".uids.sorted.tmp.* \
         "$BASE/device_network_untis.interfaces"
 }
 
@@ -431,13 +433,21 @@ run_worker() {
         APP_UID="$PACKAGE_GLOBAL"
     elif [ "$MODE" = "$MODE_RATE_ALL" ]; then
         APP_UID="$PACKAGE_ALL_NON_SYSTEM"
-        APP_PACKAGE_UIDS="$(pm list packages --user 0 -3 -U 2>/dev/null)" \
-            || die "Could not enumerate installed non-system app UIDs."
-        [ -n "$APP_PACKAGE_UIDS" ] || die "No installed non-system app UIDs found."
-        APP_UIDS="$(printf '%s\n' "$APP_PACKAGE_UIDS" |
-            sed -n 's/^package:.* uid://p' | sort -n | uniq)"
-        [ -n "$APP_UIDS" ] || die "Could not parse non-system app UIDs."
-        APP_UID_COUNT="$(printf '%s\n' "$APP_UIDS" | wc -l | tr -d ' ')"
+        [ -s "$APP_CACHE_FILE" ] || die "App display cache is unavailable."
+        APP_UIDS_LINE="$(sed -n 's/^# 非系统应用 UID 缓存：//p' "$APP_CACHE_FILE")" \
+            || die "Could not read cached non-system app UIDs."
+        [ -n "$APP_UIDS_LINE" ] || die "Cached non-system app UIDs are unavailable."
+        APP_UID_COUNT="$(printf '%s\n' "$APP_UIDS_LINE" | awk '
+            NF == 0 { exit 1 }
+            {
+                for (i = 1; i <= NF; i++) {
+                    if ($i !~ /^[0-9]+$/) exit 1
+                }
+                print NF
+            }
+        ')" || die "Invalid UID in cached non-system app list."
+        APP_UIDS="$(printf '%s\n' "$APP_UIDS_LINE" | tr ' ' '\n')" \
+            || die "Could not parse cached non-system app UIDs."
     else
         APP_UID="$(pm list packages --user 0 -U | sed -n "s/^package:${PKG} uid://p")"
         case "$APP_UID" in
@@ -822,7 +832,7 @@ select_app_package() {
         echo "应用缓存尚不可用；未等待后台刷新，请稍后重试。" >&2
         return 1
     fi
-    APP_CACHE_SNAPSHOT="$(cat "$APP_CACHE_FILE")" || {
+    APP_CACHE_SNAPSHOT="$(sed '/^# 非系统应用 UID 缓存：/d' "$APP_CACHE_FILE")" || {
         echo "读取应用显示缓存失败。" >&2
         return 1
     }
@@ -891,6 +901,7 @@ show_help() {
     echo "5. 非系统应用总限速"
     echo "   将所有已安装非系统应用的 UID 流量汇总后，共享一个输入的 kbps 出站上限；选择 2 关闭。"
     echo "   按 UID 标记会涵盖相应应用的全部进程，不能单独区分 UI 线程；共享 UID 的包也会一起受限。"
+    echo "   UID 列表由脚本启动时生成的缓存提供；开始限速前会等待缓存刷新完成。"
     echo "6. 清除残留"
     echo "   清除弱网规则、应用出站拦截、应用缓存、状态文件及统计临时文件。"
     echo "7. 使用统计"
@@ -946,7 +957,7 @@ get_app_display_name() {
 }
 
 refresh_app_cache() {
-    if ! APP_PACKAGES="$(pm list packages --user 0 -3 2>/dev/null)"; then
+    if ! APP_PACKAGES="$(pm list packages --user 0 -3 -U 2>/dev/null)"; then
         echo "读取用户 0 的非系统应用列表失败。" >&2
         return 1
     fi
@@ -954,12 +965,43 @@ refresh_app_cache() {
     APP_PACKAGES_TMP="${APP_CACHE_FILE}.packages.tmp.$$"
     APP_CACHE_ROWS_TMP="${APP_CACHE_FILE}.rows.tmp.$$"
     APP_CACHE_TMP="${APP_CACHE_FILE}.tmp.$$"
-    if ! printf '%s\n' "$APP_PACKAGES" | sed -n 's/^package://p' > "$APP_PACKAGES_TMP" \
-        || ! : > "$APP_CACHE_ROWS_TMP"; then
-        rm -f "$APP_PACKAGES_TMP" "$APP_CACHE_ROWS_TMP"
+    APP_UIDS_TMP="${APP_CACHE_FILE}.uids.tmp.$$"
+    APP_UIDS_SORTED_TMP="${APP_CACHE_FILE}.uids.sorted.tmp.$$"
+    if ! : > "$APP_PACKAGES_TMP" || ! : > "$APP_UIDS_TMP" || ! : > "$APP_CACHE_ROWS_TMP"; then
+        rm -f "$APP_PACKAGES_TMP" "$APP_UIDS_TMP" "$APP_UIDS_SORTED_TMP" "$APP_CACHE_ROWS_TMP"
         echo "创建应用缓存临时文件失败。" >&2
         return 1
     fi
+
+    if ! printf '%s\n' "$APP_PACKAGES" |
+        while IFS= read -r APP_PACKAGE_UID_LINE; do
+            case "$APP_PACKAGE_UID_LINE" in
+                package:*' uid:'*) ;;
+                *) exit 1 ;;
+            esac
+            APP_PACKAGE_UID="${APP_PACKAGE_UID_LINE#package:}"
+            APP_UID="${APP_PACKAGE_UID##* uid:}"
+            APP_PACKAGE="${APP_PACKAGE_UID% uid:*}"
+            case "$APP_PACKAGE" in
+                ''|*' '*) exit 1 ;;
+            esac
+            case "$APP_UID" in
+                ''|*[!0-9]*) exit 1 ;;
+            esac
+            printf '%s\n' "$APP_PACKAGE" >> "$APP_PACKAGES_TMP" || exit 1
+            printf '%s\n' "$APP_UID" >> "$APP_UIDS_TMP" || exit 1
+        done; then
+        rm -f "$APP_PACKAGES_TMP" "$APP_UIDS_TMP" "$APP_UIDS_SORTED_TMP" "$APP_CACHE_ROWS_TMP"
+        echo "解析非系统应用包名和 UID 失败。" >&2
+        return 1
+    fi
+    if [ ! -s "$APP_PACKAGES_TMP" ] || [ ! -s "$APP_UIDS_TMP" ] \
+        || ! sort -n -u "$APP_UIDS_TMP" > "$APP_UIDS_SORTED_TMP"; then
+        rm -f "$APP_PACKAGES_TMP" "$APP_UIDS_TMP" "$APP_UIDS_SORTED_TMP" "$APP_CACHE_ROWS_TMP"
+        echo "生成非系统应用 UID 缓存失败。" >&2
+        return 1
+    fi
+    rm -f "$APP_UIDS_TMP"
 
     APP_INDEX=0
     while IFS= read -r APP_PACKAGE; do
@@ -967,7 +1009,7 @@ refresh_app_cache() {
         APP_INDEX=$((APP_INDEX + 1))
         APP_DISPLAY_NAME="$(get_app_display_name "$APP_PACKAGE")"
         if ! printf '%s. %s/%s\n' "$APP_INDEX" "$APP_PACKAGE" "$APP_DISPLAY_NAME" >> "$APP_CACHE_ROWS_TMP"; then
-            rm -f "$APP_PACKAGES_TMP" "$APP_CACHE_ROWS_TMP" "$APP_CACHE_TMP"
+            rm -f "$APP_PACKAGES_TMP" "$APP_UIDS_SORTED_TMP" "$APP_CACHE_ROWS_TMP" "$APP_CACHE_TMP"
             echo "写入应用显示缓存失败。" >&2
             return 1
         fi
@@ -975,22 +1017,37 @@ refresh_app_cache() {
     rm -f "$APP_PACKAGES_TMP"
 
     APP_REFRESHED_AT="$(date '+%Y-%m-%d %H:%M:%S')" || {
-        rm -f "$APP_CACHE_ROWS_TMP" "$APP_CACHE_TMP"
+        rm -f "$APP_UIDS_SORTED_TMP" "$APP_CACHE_ROWS_TMP" "$APP_CACHE_TMP"
         echo "获取应用缓存刷新时间失败。" >&2
         return 1
     }
-    if ! printf '# 缓存刷新完成时间：%s\n' "$APP_REFRESHED_AT" > "$APP_CACHE_TMP" \
+    APP_UIDS_LINE="$(tr '\n' ' ' < "$APP_UIDS_SORTED_TMP" | sed 's/[[:space:]]*$//')" || {
+        rm -f "$APP_UIDS_SORTED_TMP" "$APP_CACHE_ROWS_TMP" "$APP_CACHE_TMP"
+        echo "格式化非系统应用 UID 缓存失败。" >&2
+        return 1
+    }
+    if ! printf '# 缓存刷新完成时间：%s\n# 非系统应用 UID 缓存：%s\n' \
+        "$APP_REFRESHED_AT" "$APP_UIDS_LINE" > "$APP_CACHE_TMP" \
         || ! cat "$APP_CACHE_ROWS_TMP" >> "$APP_CACHE_TMP"; then
-        rm -f "$APP_CACHE_ROWS_TMP" "$APP_CACHE_TMP"
+        rm -f "$APP_UIDS_SORTED_TMP" "$APP_CACHE_ROWS_TMP" "$APP_CACHE_TMP"
         echo "生成应用显示缓存失败。" >&2
         return 1
     fi
     rm -f "$APP_CACHE_ROWS_TMP"
+    rm -f "$APP_UIDS_SORTED_TMP"
     if ! mv "$APP_CACHE_TMP" "$APP_CACHE_FILE"; then
         rm -f "$APP_CACHE_TMP"
         echo "更新应用缓存失败。" >&2
         return 1
     fi
+}
+
+wait_for_app_cache_refresh() {
+    if [ -n "${APP_CACHE_REFRESH_PID-}" ]; then
+        wait "$APP_CACHE_REFRESH_PID" || die "Could not refresh the app UID cache; check $LOG."
+        APP_CACHE_REFRESH_PID=""
+    fi
+    [ -s "$APP_CACHE_FILE" ] || die "Cached non-system app UIDs are unavailable; check $LOG."
 }
 
 start_app_cache_refresh() {
@@ -1302,6 +1359,7 @@ while :; do
         printf '出站速率 (1-1000000 kbit/s): '
         IFS= read -r INPUT_RATE || exit 1
         validate_rate "$INPUT_RATE"
+        wait_for_app_cache_refresh
         echo "范围: 用户 0 已安装的全部非系统应用；网卡: $IFACE；合计出站上限: ${INPUT_RATE} kbit/s；持续运行直到选择 2"
         start_worker "$MODE_RATE_ALL" "$PACKAGE_ALL_NON_SYSTEM" 0 0 0 infinite "$INPUT_RATE"
         ;;
