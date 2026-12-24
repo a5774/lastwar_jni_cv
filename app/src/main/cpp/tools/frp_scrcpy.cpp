@@ -863,21 +863,40 @@ static bool parse_tcp_state_event(const std::string &line,
     return !event->fields.empty();
 }
 
-static bool matches_ip(const FrpConnectEvent &event, const char *ipv4_field,
-                       const char *ipv6_field, const std::string &ip) {
-    auto ipv4 = event.fields.find(ipv4_field);
+static bool matches_ip(const FrpConnectEvent &event) {
+    std::string v4 = "127.0.0.1";
+    std::string v6 = "::ffff:127.0.0.1";
 //    find失败返回end()
-    if (ipv4 != event.fields.end() && ipv4->second == ip) {
-        return true;
+    auto family = event.fields.find("family");
+    if (family == event.fields.end()) {
+        return false;
     }
-
-    auto ipv6 = event.fields.find(ipv6_field);
-    return ipv6 != event.fields.end() &&
-           (ipv6->second == ip || ipv6->second.find(ip) != std::string::npos);
+    if (family->second == "AF_INET") {
+        auto saddr = event.fields.find("saddr");
+        return (saddr != event.fields.end()) &&
+               (saddr->second == v4 || saddr->second.find(v4) != std::string::npos);
+    }
+    if (family->second == "AF_INET6") {
+        auto saddrv6 = event.fields.find("saddrv6");
+        return (saddrv6 != event.fields.end()) &&
+               (saddrv6->second == v6 || saddrv6->second.find(v6) != std::string::npos);
+    }
+    return false;
 }
 
-static bool is_established(const std::string &state) {
-    return !state.empty() && (state == "TCP_ESTABLISHED" || state == "1");
+static int is_established_or_closed(const std::string &state) {
+    if (!state.empty()) {
+        if (state == "TCP_ESTABLISHED" || state == "1") {
+            return TCP_ESTABLISHED;
+        }
+        if (state == "TCP_CLOSE_WAIT" || state == "7") {
+            return TCP_CLOSE_WAIT;
+        }
+        if (state == "TCP_CLOSE" || state == "8") {
+            return TCP_CLOSE;
+        }
+    }
+    return -1;
 }
 
 
@@ -938,10 +957,12 @@ void listen_tcp_established(unsigned short port, FrpConnectCallback on_event) {
         return;
     }
     char filter[128];
+//
     // TCP_ESTABLISHED is state 1; match the requested port at either endpoint.
     int filter_len = snprintf(filter, sizeof(filter),
-                              "(newstate == 1 || oldstate == 1) && (sport == %u)\n",
-                              static_cast<unsigned int>(port));
+                              "(newstate == 1 || oldstate == 1)  && (sport == %u)\n",
+                              port
+    );
     if (filter_len < 0 || static_cast<size_t>(filter_len) >= sizeof(filter)) {
         rmdir(instance_dir);
         return;
@@ -976,6 +997,9 @@ void listen_tcp_established(unsigned short port, FrpConnectCallback on_event) {
         cleanup_tracefs_instance(instance_dir, enable_path, filter_path);
         return;
     }
+//   cat  /data/adb/modules/kvm-weak-improve/weak/logs
+//    nohup ./frp_scrcpy >> ./weak/logs &
+    std::cout << "trace_pipe" << std::endl;
     char buffer[1024];
     std::string pending;
     for (;;) {
@@ -988,17 +1012,14 @@ void listen_tcp_established(unsigned short port, FrpConnectCallback on_event) {
         std::string::size_type newline;
         while ((newline = pending.find('\n')) != std::string::npos) {
             std::string line = pending.substr(0, newline);
+            std::cout << line << std::endl;
             pending.erase(0, newline + 1);
             FrpConnectEvent event;
-            if (!parse_tcp_state_event(line, &event) ||
-                !matches_ip(event, "daddr", "daddrv6", "127.0.0.1") ||
-                !matches_ip(event, "saddr", "saddrv6", "127.0.0.1")
-                    ) {
+            if (!parse_tcp_state_event(line, &event) || !matches_ip(event)) {
                 continue;
             }
             if (auto it = event.fields.find("newstate");it != event.fields.end()) {
-                on_event(event, is_established((it->second)));
-
+                on_event(event, is_established_or_closed((it->second)));
             }
         }
     }
@@ -1078,26 +1099,32 @@ void handle_tcp_event(const FrpConnectEvent &event,
                       const int action) {
 //    const auto family = event.fields.find("family");
 //    const auto family = event.fields.find("family");
-    if (action == TCP_ESTABLISHED) {
-        acquire_wake_lock();
-        execCommand(cmd_selinux_perm);
-        execCommand(iw_save_power_off);
-        execCommand(cmd_device_idle_disable);
-        remove_user_deviceidle_whitelist();
-        return;
+    switch (action) {
+        case TCP_ESTABLISHED:
+            acquire_wake_lock();
+            execCommand(cmd_selinux_perm);
+            execCommand(iw_save_power_off);
+            execCommand(cmd_device_idle_disable);
+            remove_user_deviceidle_whitelist();
+            break;
+        case TCP_CLOSE_WAIT:
+        case TCP_CLOSE:
+            release_wake_lock();
+            execCommand(iw_save_power_on);
+            execCommand(cmd_selinux_force);
+            execCommand(cmd_device_idle_enable);
+            break;
+        default:
+            break;
     }
-    release_wake_lock();
-    execCommand(iw_save_power_on);
-    execCommand(cmd_selinux_force);
-    execCommand(cmd_device_idle_enable);
 }
+
 std::mutex m;
 std::condition_variable cv;
 
 //dd if=/dev/zero of=/proc/26033/mem bs=4096 seek=$((0x9e7ff000 / 4096)) count=1
 
 int main() {
-//    listen_tcp_established(5555, handle_tcp_event);
 //    remove_user_deviceidle_whitelist();
     std::cout << "work:" << cwd_ << std::endl;
     std::cout << "effect:" << ewd_ << std::endl;
@@ -1108,7 +1135,6 @@ int main() {
 //    貌似因为最高实时线程的原因导致LMK优先级也同步调度最高
     elevate_to_realtime(SCHED_FIFO, MAX_SCHED - 1);
     setting_cgroup_high_performance(getpid());
-//    return 0;
 //  提升adbd(进程权重重置导致USB端口连接反复出现充电提示音)
 //  improve_adb_daemon_priority();
 //  默认继承线程组的policy和priority
