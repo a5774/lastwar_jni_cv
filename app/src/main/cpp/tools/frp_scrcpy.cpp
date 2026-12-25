@@ -14,9 +14,12 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
-
-
 #include <netinet/tcp.h>
+
+
+#include <sys/vfs.h>       // statfs
+#include <sys/mount.h>     // mount
+#include <sys/statfs.h>    // statfs（部分环境由 sys/vfs.h 提供）
 
 
 #include <spawn.h>
@@ -51,11 +54,12 @@ struct FrpConnectEvent {
     std::map<std::string, std::string> fields;
 };
 
+static const long kTracefsMagic = 0x74726163;
+static const char kTracefsPath[] = "/sys/kernel/tracing";
 
 typedef void (*FrpConnectCallback)(const FrpConnectEvent &event, const int action);
 
 namespace fs = std::filesystem;
-
 const char *WAKE_LOCK = "WAKE_LOCK";
 const char *SERVERIP = "139.196.194.141";
 const char *PORT = "7000";
@@ -100,11 +104,15 @@ const char *cmd_device_idle_whitelist_remove[] = {"cmd", "deviceidle", "whitelis
 
 //关闭wifi省电(非通用接口)(使用netlink api代替)
 //cmd wifi force-low-latency-mode enabled
-const char *iw_save_power_off[] = {"iw", "dev", "wlan0", "set", "power_save", "off", nullptr};
+const char *cmd_iw_save_power_off[] = {"iw", "dev", "wlan0", "set", "power_save", "off", nullptr};
 
-const char *iw_save_power_on[] = {"iw", "dev", "wlan0", "set", "power_save", "on", nullptr};
-const char *iw_get_save_power[] = {"iw", "dev", "wlan0", "get", "power_save", nullptr};
+const char *cmd_iw_save_power_on[] = {"iw", "dev", "wlan0", "set", "power_save", "on", nullptr};
+const char *cmd_iw_get_save_power[] = {"iw", "dev", "wlan0", "get", "power_save", nullptr};
 
+const char *cmd_settings_wifi_policy_off[] = {"settings", "put", "global",
+                                              "wifi_sleep_policy", "0", nullptr};
+const char *cmd_settings_wifi_policy_on[] = {"settings", "put", "global",
+                                             "wifi_sleep_policy", "1", nullptr};
 
 const int MIN_SCHED = sched_get_priority_min(SCHED_FIFO);
 const int MAX_SCHED = sched_get_priority_max(SCHED_FIFO);
@@ -159,65 +167,7 @@ void sched_priority(int pid) {
 }
 
 
-//cgroup v1
-int setting_cgroup_scheduling(const char *cgroup, pid_t pid = 0) {
-    if (pid == 0) {
-        pid = getpid();
-    }
-    char path[256];
-    snprintf(path, sizeof(path), "%s/cgroup.procs", cgroup);
-    int fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return -1;
-    }
-    char buf[32];
-    int len = snprintf(buf, sizeof(buf), "%d\n", pid);
-    if (len < 0 || len >= (int) sizeof(buf)) {
-        close(fd);
-        return -1;
-    }
-    ssize_t written = write(fd, buf, len);
-    if (written != len) {
-        close(fd);
-        return -1;
-    }
-    close(fd);
-    return 0;
-}
-
-int setting_oom_score_adj(pid_t pid = 0) {
-    if (pid == 0) {
-        pid = getpid();
-    }
-    const char *files[] = {"oom_score_adj", "oom_adj"};
-    const char *values[] = {"-1000\n", "-17\n"};
-    char path[128];
-    int result = 0;
-
-    for (int i = 0; i < 2; ++i) {
-        snprintf(path, sizeof(path), "/proc/%d/%s", static_cast<int>(pid), files[i]);
-        int fd = open(path, O_WRONLY | O_CLOEXEC);
-        if (fd < 0) {
-            result = -1;
-            continue;
-        }
-        const size_t size = strlen(values[i]);
-        const ssize_t written = write(fd, values[i], size);
-        close(fd);
-        if (written != static_cast<ssize_t>(size)) {
-            result = -1;
-        }
-    }
-    return result;
-}
-
-void setting_cgroup_high_performance(pid_t pid) {
-    setting_cgroup_scheduling("/dev/cpuset/top-app", pid);
-    setting_cgroup_scheduling("/dev/cpuctl/top-app", pid);
-    setting_cgroup_scheduling("/dev/memcg/system", pid);
-    setting_cgroup_scheduling("/sys/fs/cgroup/uid_0", pid);
-    setting_oom_score_adj(pid);
-}
+int setting_cgroup_high_performance(pid_t pid);
 
 bool is_server_alive(const char *ip) {
     struct hostent *he = gethostbyname(ip);
@@ -664,7 +614,9 @@ void improve_adb_daemon_priority() {
 //    pid_t pid;
     while (true) {
         if (is_server_alive(SERVERIP) && !is_frp_established(hex_ip, hex_port)) {
+            execCommand(cmd_selinux_perm);
             execCommand(pkill);
+            execCommand(cmd_iw_save_power_off);
             pid_t pid = spawn_service_async(cmd);
             setting_cgroup_high_performance(pid);
         }
@@ -676,8 +628,8 @@ void improve_adb_daemon_priority() {
             execCommand(cmd_am_airplane);
             execCommand(cmd_cmd_airplane);
             execCommand(cmd_setting_airplane);
-            execCommand(iw_save_power_off);
         }
+
 //        exec_process_sync(iw_get_save_power,out);
         std::this_thread::sleep_for(std::chrono::seconds(sec));
     }
@@ -736,111 +688,6 @@ void improve_adb_daemon_priority() {
     }
 }
 
-
-int create_realtime_thread(
-        pthread_t *thread,
-        void *(*start_routine)(void *),
-        void *arg,
-        int policy,
-        int priority) {
-    pthread_attr_t attr;
-    struct sched_param param{};
-    if (pthread_attr_init(&attr) != 0)
-        return -1;
-    if (pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) != 0)
-        return -1;
-    if (pthread_attr_setschedpolicy(&attr, policy) != 0)
-        return -1;
-    memset(&param, 0, sizeof(param));
-    param.sched_priority = priority;
-    if (pthread_attr_setschedparam(&attr, &param) != 0)
-        return -1;
-    int ret = pthread_create(thread, &attr, start_routine, arg);
-    pthread_attr_destroy(&attr);
-    return ret;
-}
-
-[[noreturn]] void raw_socket_listen(uint16_t port) {
-//    raw socket
-//    内核将ip层数据包复制到SOCK_RAW
-    int sock = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
-    unsigned char buf[65536];
-    while (true) {
-        ssize_t n = recv(sock, buf, sizeof(buf), 0);
-        if (n < 0) continue;
-        auto *iph = (struct iphdr *) buf;
-        if (iph->protocol != IPPROTO_TCP) continue;
-//      标准 sizeof(iphdr) ==  32bit(对齐) * 5
-//      此处 iph->ihl是指有多少个32bit对齐单位  * 4是指(32bit == 4 byte)转化为字节偏移量
-        auto *tcph = (struct tcphdr *) (buf + iph->ihl * 4);
-        uint16_t source_ = ntohs(tcph->source);
-        uint16_t dest_ = ntohs(tcph->dest);
-        if (source_ == port) {
-            printf("TCP  data detected: %ld bytes\n", n);
-        }
-    }
-}
-
-void *proc_listener_thread() {
-    int nl_sock = socket(PF_NETLINK, SOCK_DGRAM, NETLINK_CONNECTOR);
-    if (nl_sock < 0) {
-        perror("sockaddr_nl create error");
-        if (errno == EPROTONOSUPPORT) {
-            std::cout << (errno == EPROTONOSUPPORT) << std::endl;
-            perror("sockaddr_nl not support");
-        }
-        return nullptr;
-    }
-    struct sockaddr_nl sa{};
-    memset(&sa, 0, sizeof(sa));
-    sa.nl_family = AF_NETLINK;
-    sa.nl_pid = getpid();
-    sa.nl_groups = CN_IDX_PROC;
-    if (bind(nl_sock, (struct sockaddr *) &sa, sizeof(sa)) < 0) {
-        perror("sockaddr_nl bind error");
-        close(nl_sock);
-        return nullptr;
-    }
-    struct {
-        struct nlmsghdr nl_hdr;
-        enum proc_cn_mcast_op cn_mcast;
-        struct cn_msg cn_hdr;
-    } msg{};
-//    sizeof仅计算固定字段大小,不包括可变字段  __u8 data[],将cn_hdr放在class或struct末尾手动填充
-    memset(&msg, 0, sizeof(msg));
-    msg.nl_hdr.nlmsg_len = sizeof(msg);
-    msg.nl_hdr.nlmsg_type = NLMSG_DONE;
-    msg.nl_hdr.nlmsg_flags = 0;
-    msg.nl_hdr.nlmsg_seq = 0;
-    msg.nl_hdr.nlmsg_pid = getpid();
-    msg.cn_hdr.id.idx = CN_IDX_PROC;
-    msg.cn_hdr.id.val = CN_VAL_PROC;
-    msg.cn_hdr.len = sizeof(enum proc_cn_mcast_op);
-    msg.cn_mcast = PROC_CN_MCAST_LISTEN;
-    if (send(nl_sock, &msg, sizeof(msg), 0) < 0) {
-        perror("sockaddr_nl send error");
-        close(nl_sock);
-        return nullptr;
-    }
-    pid_t last_pid = 0;
-    while (true) {
-        char buf[1024];
-        ssize_t n = recv(nl_sock, buf, sizeof(buf), 0);
-        if (n <= 0) continue;
-        auto *cn_hdr = (struct cn_msg *) buf;
-        auto *ev = (struct proc_event *) cn_hdr->data;
-        pid_t pid = ev->event_data.exec.process_pid;
-        if (ev->what == PROC_EVENT_EXEC) {
-            if (pid != last_pid) {
-                printf("exec_pid:%d", pid);
-            }
-        } else if (ev->what == PROC_EVENT_EXIT) {
-            if (pid == last_pid) last_pid = 0;
-        }
-    }
-    close(nl_sock);
-    return nullptr;
-}
 
 static bool parse_tcp_state_event(const std::string &line,
                                   FrpConnectEvent *event) {
@@ -932,6 +779,52 @@ static int cleanup_tracefs_instance(const char *instance_dir,
     return result;
 }
 
+
+static int cleanup_tracefs_instances() {
+    const char *instances_dir = "/sys/kernel/tracing/instances/";
+    const char *prefix = "frp_estab_";
+    DIR *instances = opendir(instances_dir);
+    if (instances == nullptr) {
+        return -1;
+    }
+    int result = 0;
+    struct dirent *entry;
+    while ((entry = readdir(instances)) != nullptr) {
+        if (strncmp(entry->d_name, prefix, strlen(prefix)) != 0) {
+            continue;
+        }
+        char instance_dir[PATH_MAX];
+        int instance_len = snprintf(instance_dir, sizeof(instance_dir),
+                                    "%s/%s", instances_dir, entry->d_name);
+        if (instance_len < 0 || static_cast<size_t>(instance_len) >= sizeof(instance_dir)) {
+            result = -1;
+            continue;
+        }
+        if (rmdir(instance_dir) < 0) {
+            result = -1;
+        }
+    }
+    if (closedir(instances) < 0) {
+        result = -1;
+    }
+    return result;
+}
+
+static int ensure_tracefs_enabled() {
+    struct statfs filesystem{};
+    if (statfs(kTracefsPath, &filesystem) < 0 ||
+        static_cast<long>(filesystem.f_type) != kTracefsMagic) {
+        if (mount("tracefs", kTracefsPath, "tracefs", 0, NULL) < 0 ||
+            statfs(kTracefsPath, &filesystem) < 0 ||
+            static_cast<long>(filesystem.f_type) != kTracefsMagic) {
+            return -1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+
 void listen_tcp_established(unsigned short port, FrpConnectCallback on_event) {
     {
         std::lock_guard<std::mutex> lock(tid_m);
@@ -939,7 +832,11 @@ void listen_tcp_established(unsigned short port, FrpConnectCallback on_event) {
     }
     // Keep this listener's event settings and trace buffer separate from the
     // system-wide tracefs configuration.
+    // mount -t tracefs tracefs /sys/kernel/tracing
+    if (ensure_tracefs_enabled() < 0)return;
+    cleanup_tracefs_instances();
     char instance_dir[128];
+    //独立实例
     int instance_len = snprintf(instance_dir, sizeof(instance_dir),
                                 "/sys/kernel/tracing/instances/frp_estab_%ld",
                                 static_cast<long>(getpid()));
@@ -948,6 +845,7 @@ void listen_tcp_established(unsigned short port, FrpConnectCallback on_event) {
     }
     if (mkdir(instance_dir, 0755) < 0) return;
     char event_dir[192];
+    //inet_sock_set_state内核函数
     int event_dir_len = snprintf(
             event_dir, sizeof(event_dir),
             "%s/events/sock/inet_sock_set_state", instance_dir);
@@ -957,7 +855,6 @@ void listen_tcp_established(unsigned short port, FrpConnectCallback on_event) {
         return;
     }
     char filter[128];
-//
     // TCP_ESTABLISHED is state 1; match the requested port at either endpoint.
     int filter_len = snprintf(filter, sizeof(filter),
                               "(newstate == 1 || oldstate == 1)  && (sport == %u)\n",
@@ -967,10 +864,15 @@ void listen_tcp_established(unsigned short port, FrpConnectCallback on_event) {
         rmdir(instance_dir);
         return;
     }
+
     char filter_path[224];
     char enable_path[224];
     char trace_pipe_path[160];
+    char tracing_on_path[160];
+    int tracing_path_len = snprintf(tracing_on_path, sizeof(tracing_on_path), "%s/tracing_on",
+                                    instance_dir);
     int filter_path_len = snprintf(filter_path, sizeof(filter_path), "%s/filter", event_dir);
+    //控制sock 子系统事件写入tracing缓冲区
     int enable_path_len = snprintf(enable_path, sizeof(enable_path), "%s/enable", event_dir);
     int trace_pipe_path_len = snprintf(trace_pipe_path, sizeof(trace_pipe_path), "%s/trace_pipe",
                                        instance_dir);
@@ -978,6 +880,8 @@ void listen_tcp_established(unsigned short port, FrpConnectCallback on_event) {
         static_cast<size_t>(filter_path_len) >= sizeof(filter_path) ||
         enable_path_len < 0 ||
         static_cast<size_t>(enable_path_len) >= sizeof(enable_path) ||
+        tracing_path_len < 0 ||
+        static_cast<size_t>(tracing_path_len) >= sizeof(tracing_on_path) ||
         trace_pipe_path_len < 0 ||
         static_cast<size_t>(trace_pipe_path_len) >= sizeof(trace_pipe_path)) {
         rmdir(instance_dir);
@@ -987,13 +891,17 @@ void listen_tcp_established(unsigned short port, FrpConnectCallback on_event) {
         cleanup_tracefs_instance(instance_dir, enable_path, filter_path);
         return;
     }
-    int trace_pipe = open(trace_pipe_path, O_RDONLY | O_CLOEXEC);
-    if (trace_pipe < 0) {
+    if (write_tracefs_control(enable_path, "1\n", 2) < 0) {
         cleanup_tracefs_instance(instance_dir, enable_path, filter_path);
         return;
     }
-    if (write_tracefs_control(enable_path, "1\n", 2) < 0) {
-        close(trace_pipe);
+    if (write_tracefs_control(tracing_on_path, "1\n", 2) < 0) {
+        cleanup_tracefs_instance(instance_dir, enable_path, filter_path);
+        return;
+    }
+    //trace_pipe实时消费缓冲区
+    int trace_pipe = open(trace_pipe_path, O_RDONLY | O_CLOEXEC);
+    if (trace_pipe < 0) {
         cleanup_tracefs_instance(instance_dir, enable_path, filter_path);
         return;
     }
@@ -1006,13 +914,11 @@ void listen_tcp_established(unsigned short port, FrpConnectCallback on_event) {
         ssize_t count = read(trace_pipe, buffer, sizeof(buffer));
         if (count <= 0) {
             return;
-            break;
         }
         pending.append(buffer, static_cast<size_t>(count));
         std::string::size_type newline;
         while ((newline = pending.find('\n')) != std::string::npos) {
             std::string line = pending.substr(0, newline);
-            std::cout << line << std::endl;
             pending.erase(0, newline + 1);
             FrpConnectEvent event;
             if (!parse_tcp_state_event(line, &event) || !matches_ip(event)) {
@@ -1066,8 +972,8 @@ void remove_user_deviceidle_whitelist() {
     std::istringstream stream(output);
     while (std::getline(stream, line)) {
         std::string_view view(line);
-        auto user = view.find(",");
-        auto package = view.find(",", user + 1);
+        auto user = view.find(',');
+        auto package = view.find(',', user + 1);
         if (user != std::string::npos &&
             package != std::string::npos &&
             view.compare(0, user, "user") == 0) {
@@ -1103,15 +1009,16 @@ void handle_tcp_event(const FrpConnectEvent &event,
         case TCP_ESTABLISHED:
             acquire_wake_lock();
             execCommand(cmd_selinux_perm);
-            execCommand(iw_save_power_off);
+            execCommand(cmd_iw_save_power_off);
+            execCommand(cmd_settings_wifi_policy_off);
             execCommand(cmd_device_idle_disable);
             remove_user_deviceidle_whitelist();
             break;
         case TCP_CLOSE_WAIT:
         case TCP_CLOSE:
             release_wake_lock();
-            execCommand(iw_save_power_on);
-            execCommand(cmd_selinux_force);
+            execCommand(cmd_iw_save_power_on);
+            execCommand(cmd_settings_wifi_policy_on);
             execCommand(cmd_device_idle_enable);
             break;
         default:
@@ -1123,9 +1030,9 @@ std::mutex m;
 std::condition_variable cv;
 
 //dd if=/dev/zero of=/proc/26033/mem bs=4096 seek=$((0x9e7ff000 / 4096)) count=1
-
 int main() {
 //    remove_user_deviceidle_whitelist();
+    execCommand(cmd_selinux_perm);
     std::cout << "work:" << cwd_ << std::endl;
     std::cout << "effect:" << ewd_ << std::endl;
     std::cout << "main_thread_tid:" << syscall(SYS_gettid) << std::endl;
